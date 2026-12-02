@@ -488,8 +488,37 @@ func (s *Store) saveToDisk(sess *Session) error {
 	}
 
 	path := s.sessionFilePath(sess)
-	if err := os.WriteFile(path, data, 0600); err != nil {
+	f, err := os.CreateTemp(s.dataDir, ".session-*.tmp")
+	if err != nil {
+		return fmt.Errorf("creating session file: %w", err)
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if _, err := f.Write(data); err != nil {
+		f.Close()
 		return fmt.Errorf("writing session file: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return fmt.Errorf("syncing session file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("closing session file: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return fmt.Errorf("replacing session file: %w", err)
+	}
+	dir, err := os.Open(s.dataDir)
+	if err != nil {
+		return fmt.Errorf("opening session directory: %w", err)
+	}
+	syncErr := dir.Sync()
+	closeErr := dir.Close()
+	if syncErr != nil {
+		return fmt.Errorf("syncing session directory: %w", syncErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("closing session directory: %w", closeErr)
 	}
 
 	return nil

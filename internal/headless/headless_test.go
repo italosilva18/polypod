@@ -54,6 +54,72 @@ func TestOutputFormatConstants(t *testing.T) {
 	}
 }
 
+func TestStreamMetadataNeverIncludesToolPayload(t *testing.T) {
+	t.Setenv("POLYPOD_EXTERNAL_JOBS", "1")
+	cfg := Config{Prompt: "synthetic", OutputFormat: FormatStreamJSON, SessionID: "private-session"}
+	stream := func(ctx context.Context, msg adapter.InMessage, chunks chan<- adapter.StreamChunk) {
+		defer close(chunks)
+		chunks <- adapter.StreamChunk{SessionPersisted: true}
+		for _, kind := range []adapter.ToolEventType{adapter.ToolEventStart, adapter.ToolEventStart, adapter.ToolEventProgress, adapter.ToolEventComplete} {
+			chunks <- adapter.StreamChunk{ToolEvent: &adapter.ToolEventInfo{Type: kind, ToolID: "private-id", ToolName: "private-name", Args: map[string]any{"token": "private-token"}, Result: "private-result", Error: "private-error"}}
+		}
+		chunks <- adapter.StreamChunk{Delta: "Resposta"}
+		chunks <- adapter.StreamChunk{Done: true}
+	}
+	out := captureStdout(t, func() {
+		if err := Run(context.Background(), cfg, nil, stream, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	})
+	for _, secret := range []string{"private-id", "private-name", "private-token", "private-result", "private-error"} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("private tool data leaked: %s", secret)
+		}
+	}
+	var progress []map[string]any
+	persisted := false
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		var event map[string]any
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			t.Fatal(err)
+		}
+		if event["type"] == "progress" {
+			progress = append(progress, event)
+		}
+		if event["type"] == "session" {
+			persisted = event["persisted"] == true
+			if len(event) != 2 {
+				t.Fatal("session identity must not escape")
+			}
+		}
+	}
+	if !persisted || len(progress) != 2 || progress[0]["toolCallsStarted"] != float64(1) || progress[1]["toolCallsCompleted"] != float64(1) {
+		t.Fatalf("invalid metadata: %s", out)
+	}
+}
+
+func TestExternalJobsRetainsLegacyConversationAndMemoryScope(t *testing.T) {
+	t.Setenv("POLYPOD_EXTERNAL_JOBS", "1")
+	t.Setenv("POLYPOD_HEADLESS_SESSION", "client-a")
+	var got adapter.InMessage
+	handler := func(_ context.Context, msg adapter.InMessage) (adapter.OutMessage, error) {
+		got = msg
+		return adapter.OutMessage{Text: "synthetic"}, nil
+	}
+	var result Result
+	out := captureStdout(t, func() {
+		if err := Run(context.Background(), Config{Prompt: "synthetic", OutputFormat: FormatJSON}, handler, nil, nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if err := json.Unmarshal([]byte(out), &result); err != nil {
+		t.Fatal(err)
+	}
+	if got.UserID != "client-a" || got.Metadata["polypod_session_id"] != "headless:client-a" || result.SessionID != "headless:client-a" {
+		t.Fatalf("gateway scope changed: user=%q metadata=%v result=%q", got.UserID, got.Metadata, result.SessionID)
+	}
+}
+
 func TestConfigStructFields(t *testing.T) {
 	cfg := Config{
 		Prompt:       "hello",
@@ -511,4 +577,32 @@ func splitNonEmpty(s string) []string {
 		}
 	}
 	return out
+}
+
+func TestRunConversationIsolation(t *testing.T) {
+	t.Setenv("POLYPOD_EXTERNAL_JOBS", "1")
+	t.Setenv("POLYPOD_HEADLESS_SESSION", "conversation-a")
+	seen := []string{}
+	handler := func(ctx context.Context, msg adapter.InMessage) (adapter.OutMessage, error) {
+		seen = append(seen, msg.Channel+":"+msg.UserID)
+		return adapter.OutMessage{Text: "ok"}, nil
+	}
+	for _, id := range []string{"", "conversation-b", ""} {
+		captureStdout(t, func() {
+			if err := Run(context.Background(), Config{Prompt: "hello", OutputFormat: FormatJSON, SessionID: id}, handler, nil, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	if strings.Join(seen, ",") != "headless:conversation-a,headless:conversation-b,headless:conversation-a" {
+		t.Fatal(seen)
+	}
+}
+func TestRunStreamRequiresCompletion(t *testing.T) {
+	captureStdout(t, func() {
+		err := Run(context.Background(), Config{Prompt: "hello", OutputFormat: FormatStreamJSON}, nil, func(ctx context.Context, msg adapter.InMessage, ch chan<- adapter.StreamChunk) { close(ch) }, nil, nil)
+		if err == nil {
+			t.Fatal("accepted incomplete stream")
+		}
+	})
 }

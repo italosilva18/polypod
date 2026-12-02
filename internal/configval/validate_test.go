@@ -129,3 +129,32 @@ func TestHasErrors(t *testing.T) {
 		t.Error("should have errors")
 	}
 }
+
+func TestValidateChatGPTNativeEndpointDoesNotRequireCompatibilityURL(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.AI.Provider = "chatgpt"
+	cfg.AI.APIKey = ""
+	cfg.AI.BaseURL = ""
+	cfg.AI.Model = "gpt-6.1-sol"
+	cfg.CLI.Enabled = true
+	if problems := Validate(cfg); HasErrors(problems) {
+		t.Fatalf("native ChatGPT account config rejected before startup: %+v", problems)
+	}
+}
+
+func TestValidateCompatibilityProvidersStillRequireBaseURL(t *testing.T) {
+	for _, name := range []string{"openai", "deepseek", "ollama", "nvidia"} {
+		t.Run(name, func(t *testing.T) {
+			cfg := config.DefaultConfig()
+			cfg.AI.Provider = name
+			cfg.AI.APIKey = "synthetic"
+			cfg.AI.BaseURL = ""
+			for _, problem := range Validate(cfg) {
+				if problem.Field == "ai.base_url" && problem.Severity == "error" {
+					return
+				}
+			}
+			t.Fatal("existing compatibility endpoint requirement was lost")
+		})
+	}
+}

@@ -40,18 +40,18 @@ type Config struct {
 
 // Result is the structured output of a headless run.
 type Result struct {
-	Content       string  `json:"content"`
-	SessionID     string  `json:"session_id"`
-	EventVersion  int     `json:"event_version,omitempty"`
-	LastSequence  uint64  `json:"last_sequence,omitempty"`
-	Provider      string  `json:"provider,omitempty"`
-	Model         string  `json:"model"`
-	CostUSD       float64 `json:"cost_usd"`
-	CostMeasured  bool    `json:"cost_measured"`
-	Steps         int     `json:"steps"`
-	ToolFailures  int     `json:"tool_failures"`
-	DurationMS    int64   `json:"duration_ms"`
-	Tokens        struct {
+	Content      string  `json:"content"`
+	SessionID    string  `json:"session_id"`
+	EventVersion int     `json:"event_version,omitempty"`
+	LastSequence uint64  `json:"last_sequence,omitempty"`
+	Provider     string  `json:"provider,omitempty"`
+	Model        string  `json:"model"`
+	CostUSD      float64 `json:"cost_usd"`
+	CostMeasured bool    `json:"cost_measured"`
+	Steps        int     `json:"steps"`
+	ToolFailures int     `json:"tool_failures"`
+	DurationMS   int64   `json:"duration_ms"`
+	Tokens       struct {
 		Prompt     int `json:"prompt"`
 		Completion int `json:"completion"`
 		Total      int `json:"total"`
@@ -100,6 +100,9 @@ func ReplayEvents(out io.Writer, journal *session.EventJournal, sessionID string
 
 // Run executes a single prompt and returns the result.
 func Run(ctx context.Context, cfg Config, handler adapter.MessageHandler, streamHandler adapter.StreamHandler, convMgr *conversation.Manager, aiSvc *ai.Service) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	externalJobs := os.Getenv("POLYPOD_EXTERNAL_JOBS") == "1"
 	prompt := cfg.Prompt
 
 	// Read from stdin if prompt is empty or "-"
@@ -129,9 +132,24 @@ func Run(ctx context.Context, cfg Config, handler adapter.MessageHandler, stream
 	}
 
 	start := time.Now()
+	userID := "cli"
+	resultSessionID := cfg.SessionID
+	if externalJobs {
+		userID = cfg.SessionID
+		if userID == "" {
+			userID = os.Getenv("POLYPOD_HEADLESS_SESSION")
+		}
+		if userID == "" {
+			userID = "cli"
+		}
+		resultSessionID = "headless:" + userID
+	}
 
 	metadata := map[string]string{}
-	if cfg.SessionID != "" {
+	if externalJobs {
+		// Preserve the memory/journal scope used by previous E3 releases.
+		metadata["polypod_session_id"] = resultSessionID
+	} else if cfg.SessionID != "" {
 		metadata["polypod_session_id"] = cfg.SessionID
 	}
 	if cfg.TurnID != "" {
@@ -144,7 +162,7 @@ func Run(ctx context.Context, cfg Config, handler adapter.MessageHandler, stream
 
 	msg := adapter.InMessage{
 		Channel:   "headless",
-		UserID:    "cli",
+		UserID:    userID,
 		Text:      prompt,
 		Timestamp: time.Now(),
 		Metadata:  msgMeta,
@@ -158,7 +176,7 @@ func Run(ctx context.Context, cfg Config, handler adapter.MessageHandler, stream
 		}
 		result := Result{
 			Content:      resp.Text,
-			SessionID:    cfg.SessionID,
+			SessionID:    resultSessionID,
 			EventVersion: resp.EventVersion,
 			LastSequence: resp.EventSequence,
 			DurationMS:   time.Since(start).Milliseconds(),
@@ -195,8 +213,16 @@ func Run(ctx context.Context, cfg Config, handler adapter.MessageHandler, stream
 		go streamHandler(ctx, msg, chunks)
 
 		var content strings.Builder
+		done := false
+		started, completed := map[string]bool{}, map[string]bool{}
 		encoder := json.NewEncoder(out)
 		emit := func(chunk adapter.StreamChunk, event map[string]any) error {
+			if externalJobs {
+				if event["type"] == "done" {
+					event["session_id"] = resultSessionID
+				}
+				return encoder.Encode(event)
+			}
 			version := session.EventProtocolVersion
 			if chunk.EventVersion > 0 {
 				version = chunk.EventVersion
@@ -220,7 +246,34 @@ func Run(ctx context.Context, cfg Config, handler adapter.MessageHandler, stream
 				}
 				return chunk.Error
 			}
-			if chunk.ToolEvent != nil {
+			if externalJobs && chunk.SessionPersisted {
+				if err := encoder.Encode(map[string]any{"type": "session", "persisted": true}); err != nil {
+					return err
+				}
+			}
+			if externalJobs && chunk.ToolEvent != nil {
+				ev := chunk.ToolEvent
+				if ev.ToolID != "" {
+					beforeStart, beforeComplete := len(started), len(completed)
+					switch ev.Type {
+					case adapter.ToolEventStart:
+						started[ev.ToolID] = true
+					case adapter.ToolEventComplete, adapter.ToolEventError:
+						started[ev.ToolID] = true
+						completed[ev.ToolID] = true
+					}
+					if beforeStart != len(started) || beforeComplete != len(completed) {
+						phase := "tool"
+						if len(started) == len(completed) {
+							phase = "thinking"
+						}
+						if err := encoder.Encode(map[string]any{"type": "progress", "phase": phase, "toolCallsStarted": len(started), "toolCallsCompleted": len(completed)}); err != nil {
+							return err
+						}
+					}
+				}
+			}
+			if !externalJobs && chunk.ToolEvent != nil {
 				if err := emit(chunk, toolStreamEvent(chunk.ToolEvent)); err != nil {
 					return fmt.Errorf("escrevendo evento de ferramenta: %w", err)
 				}
@@ -235,6 +288,7 @@ func Run(ctx context.Context, cfg Config, handler adapter.MessageHandler, stream
 				}
 			}
 			if chunk.Done {
+				done = true
 				event := map[string]any{
 					"type":        "done",
 					"content":     content.String(),
@@ -247,6 +301,10 @@ func Run(ctx context.Context, cfg Config, handler adapter.MessageHandler, stream
 					return fmt.Errorf("escrevendo resultado final: %w", err)
 				}
 			}
+		}
+
+		if !done {
+			return io.ErrUnexpectedEOF
 		}
 
 	default: // text

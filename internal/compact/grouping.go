@@ -49,6 +49,37 @@ func GroupMessagesByAPIRound(messages []conversation.Message) [][]conversation.M
 		groups = append(groups, current)
 	}
 
+	if len(groups) < 2 {
+		if fallback := groupByUserPromptFallback(messages); len(fallback) >= 2 {
+			return fallback
+		}
+	}
+
+	return groups
+}
+
+// groupByUserPromptFallback splits sessions that accumulated repeated failed or
+// unanswered user turns (0 or 1 assistant messages total) into separate groups
+// per non-tool-result user message so auto-compaction cannot stall permanently
+// with ErrNotEnoughMessages.
+func groupByUserPromptFallback(messages []conversation.Message) [][]conversation.Message {
+	var groups [][]conversation.Message
+	var current []conversation.Message
+	seenUser := false
+	for _, msg := range messages {
+		if msg.Role == conversation.RoleUser && !isToolResult(msg) {
+			if seenUser && len(current) > 0 {
+				groups = append(groups, current)
+				current = []conversation.Message{msg}
+				continue
+			}
+			seenUser = true
+		}
+		current = append(current, msg)
+	}
+	if len(current) > 0 {
+		groups = append(groups, current)
+	}
 	return groups
 }
 

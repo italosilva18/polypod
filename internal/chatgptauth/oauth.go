@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -126,7 +127,11 @@ func (m *Manager) LoginAccount(ctx context.Context, accountID string) (*Credenti
 	challengeHash := sha256.Sum256([]byte(verifier))
 	challenge := base64.RawURLEncoding.EncodeToString(challengeHash[:])
 
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	callbackAddr := os.Getenv("POLYPOD_CHATGPT_CALLBACK_ADDR")
+	if callbackAddr == "" {
+		callbackAddr = "127.0.0.1:0"
+	}
+	listener, err := net.Listen("tcp", callbackAddr)
 	if err != nil {
 		return nil, fmt.Errorf("abrindo callback local: %w", err)
 	}
@@ -181,8 +186,14 @@ func (m *Manager) LoginAccount(ctx context.Context, accountID string) (*Credenti
 		"ext_agent_host_id":     {hostID},
 	}
 	loginURL := authorizeURL + "?" + params.Encode()
-	if err := openBrowser(loginURL); err != nil {
-		return nil, fmt.Errorf("abrindo navegador: %w", err)
+	if os.Getenv("POLYPOD_AUTH_NO_BROWSER") == "1" {
+		fmt.Println("Abra este endereço para autorizar a conta ChatGPT:")
+		fmt.Println(loginURL)
+	} else {
+		if err := openBrowser(loginURL); err != nil {
+			return nil, fmt.Errorf("abrindo navegador: %w", err)
+		}
+		fmt.Println("Navegador aberto. Autorize o Polypod na sua conta ChatGPT...")
 	}
 
 	var result callbackResult
@@ -202,7 +213,7 @@ func (m *Manager) LoginAccount(ctx context.Context, accountID string) (*Credenti
 	if result.clientID == "" && strings.HasPrefix(registrationClientID, "oaiapp_") {
 		result.clientID = registrationClientID
 	}
-	if !strings.HasPrefix(result.clientID, "oaiapp_") {
+	if !strings.HasPrefix(result.clientID, "oaiapp_") || (registrationClientID != dynamicClientID && result.clientID != registrationClientID) {
 		return nil, fmt.Errorf("cliente OAuth emitido ausente ou invalido")
 	}
 
@@ -225,6 +236,11 @@ func (m *Manager) LoginAccount(ctx context.Context, accountID string) (*Credenti
 		AccessToken: tr.AccessToken, RefreshToken: tr.RefreshToken, Scopes: granted,
 		ExpiresAt: time.Now().Add(time.Duration(tr.ExpiresIn) * time.Second),
 	}
+	unlock, err := m.lockE3Credentials(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if err := m.store.SaveAccount(accountID, cred); err != nil {
 		return nil, err
 	}
@@ -299,6 +315,11 @@ func (m *Manager) Refresh(ctx context.Context, cred *Credential) (*Credential, e
 func (m *Manager) AccessToken(ctx context.Context) (string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	unlock, err := m.lockE3Credentials(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
 	cred, err := m.store.Load()
 	if err != nil {
 		return "", err
@@ -312,16 +333,23 @@ func (m *Manager) AccessToken(ctx context.Context) (string, error) {
 			return "", err
 		}
 	}
+	if !hasScope(cred.Scopes, requiredScope) {
+		return "", fmt.Errorf("a conta nao autorizou o uso do plano ChatGPT")
+	}
 	return cred.AccessToken, nil
 }
 
-func (m *Manager) Status() (*Credential, error)                     { return m.store.Load() }
-func (m *Manager) StatusAccount(id string) (*Credential, error)    { return m.store.LoadAccount(id) }
-func (m *Manager) ListAccounts() ([]AccountSummary, error)         { return m.store.ListAccounts() }
-func (m *Manager) UseAccount(accountID string) error               { return m.store.SetActiveAccount(accountID) }
-func (m *Manager) Logout() error                                   { return m.store.Delete() }
-func (m *Manager) LogoutAccount(accountID string) error            { return m.store.DeleteAccount(accountID) }
-func (m *Manager) LogoutAll() error                                { return m.store.DeleteAll() }
+func (m *Manager) Status() (*Credential, error)                 { return m.store.Load() }
+func (m *Manager) StatusAccount(id string) (*Credential, error) { return m.store.LoadAccount(id) }
+func (m *Manager) ListAccounts() ([]AccountSummary, error)      { return m.store.ListAccounts() }
+func (m *Manager) UseAccount(accountID string) error {
+	return m.mutateE3Credentials(func() error { return m.store.SetActiveAccount(accountID) })
+}
+func (m *Manager) Logout() error { return m.mutateE3Credentials(m.store.Delete) }
+func (m *Manager) LogoutAccount(accountID string) error {
+	return m.mutateE3Credentials(func() error { return m.store.DeleteAccount(accountID) })
+}
+func (m *Manager) LogoutAll() error { return m.mutateE3Credentials(m.store.DeleteAll) }
 
 func (m *Manager) Models(ctx context.Context) ([]Model, error) {
 	token, err := m.AccessToken(ctx)
@@ -431,6 +459,9 @@ func (m *Manager) fetchRSAKey(ctx context.Context, kid string) (*rsa.PublicKey, 
 }
 
 func openBrowser(target string) error {
+	if runtime.GOOS == "darwin" {
+		return exec.Command("open", target).Start()
+	}
 	if os.Geteuid() == 0 {
 		name := os.Getenv("POLYPOD_DESKTOP_USER")
 		if name == "" {
@@ -439,4 +470,15 @@ func openBrowser(target string) error {
 		return exec.Command("/usr/sbin/runuser", "-u", name, "--", "/usr/bin/xdg-open", target).Start()
 	}
 	return exec.Command("xdg-open", target).Start()
+}
+
+func (m *Manager) mutateE3Credentials(change func() error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	unlock, err := m.lockE3Credentials(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return change()
 }

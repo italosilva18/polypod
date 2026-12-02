@@ -341,6 +341,33 @@ func TestGroupMessagesByAPIRound_SplitsAtAssistantBoundaries(t *testing.T) {
 	}
 }
 
+func TestGroupMessagesByAPIRound_FallsBackOnRepeatedUnansweredUserTurns(t *testing.T) {
+	msgs := []conversation.Message{
+		{Role: conversation.RoleSystem, Content: "sys"},
+		{Role: conversation.RoleUser, Content: "u1"},
+		{Role: conversation.RoleAssistant, Content: "a1"},
+		{Role: conversation.RoleUser, Content: "u2 failed"},
+		{Role: conversation.RoleUser, Content: "u3 failed"},
+		{Role: conversation.RoleUser, Content: "u4 failed"},
+	}
+	groups := GroupMessagesByAPIRound(msgs)
+	if len(groups) != 4 {
+		t.Fatalf("expected 4 fallback groups, got %d", len(groups))
+	}
+	if len(groups[0]) != 3 || groups[0][0].Role != conversation.RoleSystem || groups[0][2].Role != conversation.RoleAssistant {
+		t.Fatalf("unexpected group 0: %+v", groups[0])
+	}
+	// Tool results must not split away from their assistant tool_use.
+	toolPair := []conversation.Message{
+		{Role: conversation.RoleUser, Content: "u1"},
+		{Role: conversation.RoleAssistant, Content: `{"tool_use":"bash"}`},
+		{Role: conversation.RoleUser, Content: `tool_result tool_use_id: 1 ok`},
+	}
+	if g := GroupMessagesByAPIRound(toolPair); len(g) != 1 {
+		t.Fatalf("tool_result must remain attached to tool_use, got %d groups", len(g))
+	}
+}
+
 // --- BuildResultMessages -----------------------------------------------------
 
 func TestBuildResultMessages_ConcatenatesSummaryAndPreserved(t *testing.T) {

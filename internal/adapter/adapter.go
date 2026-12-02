@@ -40,9 +40,10 @@ type StreamChunk struct {
 	EventVersion  int
 	EventSequence uint64
 	// SessionRevision is the manifest revision durably saved with a CLI turn.
-	SessionRevision string
-	ToolEvent       *ToolEventInfo // non-nil when this chunk carries a tool event
-	Usage           *Usage         // populated on the terminal Done chunk
+	SessionRevision  string
+	SessionPersisted bool           // a user turn was durably saved before inference
+	ToolEvent        *ToolEventInfo // non-nil when this chunk carries a tool event
+	Usage            *Usage         // populated on the terminal Done chunk
 }
 
 // StreamHandler processes an incoming message and streams the response via chunks channel.

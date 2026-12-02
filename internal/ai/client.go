@@ -20,26 +20,26 @@ import (
 
 // Client wraps the OpenAI-compatible API client for DeepSeek.
 type Client struct {
-	client           *openai.Client
-	responseProvider providerapi.Provider
-	providerMu       sync.RWMutex // protects responseProvider during interactive switches
-	providerName     string
-	textOnly         bool
-	modelMu          sync.RWMutex // protects the manually selected default model
-	model            string
-	maxTok           int
-	maxToolIter      int
-	temp             float32
-	toolsOn          bool
-	skills           SkillRegistry
-	skillNamesMu     sync.RWMutex
-	skillNames       []string
-	toolSelectionMu  sync.Mutex
-	toolSelections   map[toolSessionID]*toolSelection
-	costEngine       *tracking.CostEngine
-	toolEventMu      sync.RWMutex
-	toolEventCB      ToolEventCallback
-	streamingToolMgr *StreamingToolManager
+	client             *openai.Client
+	responseProvider   providerapi.Provider
+	providerMu         sync.RWMutex // protects responseProvider during interactive switches
+	providerName       string
+	textOnly           bool
+	modelMu            sync.RWMutex // protects the manually selected default model
+	model              string
+	maxTok             int
+	maxToolIter        int
+	temp               float32
+	toolsOn            bool
+	skills             SkillRegistry
+	skillNamesMu       sync.RWMutex
+	skillNames         []string
+	toolSelectionMu    sync.Mutex
+	toolSelections     map[toolSessionID]*toolSelection
+	costEngine         *tracking.CostEngine
+	toolEventMu        sync.RWMutex
+	toolEventCB        ToolEventCallback
+	streamingToolMgr   *StreamingToolManager
 	effortMu           sync.RWMutex
 	effort             string
 	repoPlaybook       *RepoPlaybookStore
@@ -132,7 +132,9 @@ func (c *Client) SetStreamingToolManager(stm *StreamingToolManager) {
 // NewClient creates a DeepSeek client using OpenAI-compatible API.
 func NewClient(cfg config.AIConfig, skills SkillRegistry) *Client {
 	ocfg := openai.DefaultConfig(cfg.APIKey)
-	ocfg.BaseURL = cfg.BaseURL
+	if cfg.BaseURL != "" {
+		ocfg.BaseURL = cfg.BaseURL
+	}
 	c := &Client{
 		client:       openai.NewClientWithConfig(ocfg),
 		providerName: cfg.Provider,
@@ -155,7 +157,7 @@ func NewClient(cfg config.AIConfig, skills SkillRegistry) *Client {
 			baseURL = acctMgr.ActiveBaseURL(cfg.Provider)
 		}
 		c.responseProvider = providerapi.ProviderFactoryWithTokenSource(cfg.Provider, acctMgr.TokenSource(cfg.Provider), baseURL)
-	} else if cfg.Provider == "anthropic" || cfg.Provider == "google" || cfg.Provider == "ollama" {
+	} else if cfg.Provider == "anthropic" || cfg.Provider == "google" || cfg.Provider == "ollama" || (cfg.BaseURL == "" && cfg.Provider != "" && cfg.Provider != "openai") {
 		c.responseProvider = providerapi.ProviderFactory(cfg.Provider, cfg.APIKey, cfg.BaseURL)
 	}
 	if cfg.FallbackProvider != "" && cfg.FallbackProvider != cfg.Provider && cfg.FallbackModel != "" {

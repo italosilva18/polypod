@@ -66,7 +66,7 @@ type Store struct {
 }
 
 func NewStore(path string) *Store {
-	return &Store{path: path, storage: securestorage.NewFileStorage(path, "")}
+	return &Store{path: path, storage: newAccountStorage(path)}
 }
 
 func normalizeAccountID(accountID, email, subject string) string {

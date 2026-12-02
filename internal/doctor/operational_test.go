@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -106,6 +107,9 @@ func TestHeartbeatFreshnessAndFailures(t *testing.T) {
 }
 
 func TestBootAndDesktopLiveProbes(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux systemd/X11 probe")
+	}
 	t.Setenv("WAYLAND_DISPLAY", "")
 	t.Setenv("DISPLAY", ":99")
 	captureCalls, inputCalls := 0, 0

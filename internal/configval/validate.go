@@ -43,7 +43,9 @@ func Validate(cfg *config.Config) []ConfigError {
 		})
 	}
 
-	if cfg.AI.BaseURL == "" {
+	// ChatGPT OAuth resolves its endpoint from the native provider.
+	// Requiring a compatibility API URL prevents the operator from starting.
+	if cfg.AI.Provider != "chatgpt" && cfg.AI.BaseURL == "" {
 		errs = append(errs, ConfigError{
 			Field:      "ai.base_url",
 			Message:    "base_url vazio",

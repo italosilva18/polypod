@@ -9,6 +9,14 @@ import (
 	"time"
 )
 
+// Tests must never read or mutate the user's OS keychain.
+func TestMain(m *testing.M) {
+	if err := os.Setenv("POLYPOD_CREDENTIAL_BACKEND", "file"); err != nil {
+		panic(err)
+	}
+	os.Exit(m.Run())
+}
+
 // clearProviderEnv zeroes every provider env var so tests that exercise
 // AutoDetect / GetCredentials env fallback aren't polluted by the host.
 // t.Setenv("X", "") effectively unsets the variable for the code under test,

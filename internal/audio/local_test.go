@@ -174,7 +174,10 @@ func TestLocalTranscriberSerializesWhisper(t *testing.T) {
 
 func localTestConfig(t *testing.T, workerBody string) (LocalConfig, string) {
 	t.Helper()
-	dir := t.TempDir()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	wav := filepath.Join(dir, "fixture.wav")
 	header := make([]byte, 44)
 	copy(header[:4], "RIFF")

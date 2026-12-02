@@ -102,6 +102,9 @@ type KeyStore struct {
 // It attempts to use the OS keychain first, falling back to an AES-encrypted
 // JSON file at <dataDir>/credentials.enc.
 func NewKeyStore(dataDir string) *KeyStore {
+	if os.Getenv("POLYPOD_CREDENTIAL_BACKEND") == "file" {
+		return &KeyStore{storage: securestorage.NewFileStorage(filepath.Join(dataDir, "credentials.enc"), ""), dataDir: dataDir}
+	}
 	primary := securestorage.NewKeychainStorage("polypod")
 
 	credPath := filepath.Join(dataDir, "credentials.enc")

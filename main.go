@@ -50,6 +50,7 @@ import (
 	"github.com/costa/polypod/internal/doctor"
 	"github.com/costa/polypod/internal/document"
 	"github.com/costa/polypod/internal/dotenv"
+	"github.com/costa/polypod/internal/e3runtime"
 	"github.com/costa/polypod/internal/evolution"
 	"github.com/costa/polypod/internal/git"
 	"github.com/costa/polypod/internal/githook"
@@ -308,6 +309,14 @@ func handleSubcommand() bool {
 			}
 		}
 		return true
+	case "e3":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := e3runtime.Run(ctx, os.Args[2:], os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "A operação nativa da Poly não concluiu.")
+			os.Exit(1)
+		}
+		return true
 	case "auth":
 		dotenv.Load(".")
 		if envDir := os.Getenv("POLYPOD_ENV_DIR"); envDir != "" {
@@ -555,7 +564,7 @@ func buildProviderRegistry(cfg *config.Config, multiAuth *auth.MultiProviderAuth
 			}
 			reg.Register(provider.ProviderFactoryWithTokenSource(cfg.AI.Provider, acctMgr.TokenSource(cfg.AI.Provider), baseURL))
 		} else {
-			reg.Register(provider.NewOpenAICompat(cfg.AI.Provider, primaryKey, cfg.AI.BaseURL))
+			reg.Register(provider.ProviderFactory(cfg.AI.Provider, primaryKey, cfg.AI.BaseURL))
 		}
 	}
 
@@ -1064,7 +1073,7 @@ func makeStreamHandlerWithEvents(convMgr *conversation.Manager, aiSvc *ai.Servic
 		}
 		guard, err := beginCLITurnGuard(ctx, msg, turns, storage)
 		if err != nil {
-			chunks <- adapter.StreamChunk{Error: err, Done: true}
+			sendStreamChunk(ctx, chunks, adapter.StreamChunk{Error: err, Done: true})
 			return
 		}
 		defer func() {
@@ -1077,12 +1086,12 @@ func makeStreamHandlerWithEvents(convMgr *conversation.Manager, aiSvc *ai.Servic
 
 		sess, err := convMgr.GetSession(ctx, msg.Channel, msg.UserID)
 		if err != nil {
-			chunks <- adapter.StreamChunk{Error: err, Done: true}
+			sendStreamChunk(ctx, chunks, adapter.StreamChunk{Error: err, Done: true})
 			return
 		}
 		if guard != nil {
 			if err := convMgr.CheckCurrentSnapshot(ctx, sess); err != nil {
-				chunks <- adapter.StreamChunk{Error: err, Done: true}
+				sendStreamChunk(ctx, chunks, adapter.StreamChunk{Error: err, Done: true})
 				return
 			}
 		}
@@ -1106,21 +1115,21 @@ func makeStreamHandlerWithEvents(convMgr *conversation.Manager, aiSvc *ai.Servic
 		if events != nil && !acpManaged && turnKey != "" {
 			receipt, fresh, claimErr := events.ClaimTurn(eventScope, turnKey, msg.Text)
 			if claimErr != nil {
-				chunks <- adapter.StreamChunk{Error: claimErr, Done: true}
+				sendStreamChunk(ctx, chunks, adapter.StreamChunk{Error: claimErr, Done: true})
 				return
 			}
 			if !fresh {
 				if receipt.Error != "" {
-					chunks <- adapter.StreamChunk{Error: errors.New(receipt.Error), Done: true,
-						EventVersion: session.EventProtocolVersion, EventSequence: receipt.LastSequence}
+					sendStreamChunk(ctx, chunks, adapter.StreamChunk{Error: errors.New(receipt.Error), Done: true,
+						EventVersion: session.EventProtocolVersion, EventSequence: receipt.LastSequence})
 					return
 				}
 				if receipt.Content != "" {
-					chunks <- adapter.StreamChunk{Delta: receipt.Content,
-						EventVersion: session.EventProtocolVersion, EventSequence: receipt.LastSequence}
+					sendStreamChunk(ctx, chunks, adapter.StreamChunk{Delta: receipt.Content,
+						EventVersion: session.EventProtocolVersion, EventSequence: receipt.LastSequence})
 				}
-				chunks <- adapter.StreamChunk{Done: true,
-					EventVersion: session.EventProtocolVersion, EventSequence: receipt.LastSequence}
+				sendStreamChunk(ctx, chunks, adapter.StreamChunk{Done: true,
+					EventVersion: session.EventProtocolVersion, EventSequence: receipt.LastSequence})
 				return
 			}
 			claimedTurn = true
@@ -1140,7 +1149,7 @@ func makeStreamHandlerWithEvents(convMgr *conversation.Manager, aiSvc *ai.Servic
 		if msg.Channel == "cli" && resumeTurnID == "" {
 			if err := ensureCLINextTurnResolved(turns, scope, sess); err != nil {
 				finishReceipt("", "", err.Error())
-				chunks <- adapter.StreamChunk{Error: err, Done: true}
+				sendStreamChunk(ctx, chunks, adapter.StreamChunk{Error: err, Done: true})
 				return
 			}
 		}
@@ -1154,7 +1163,7 @@ func makeStreamHandlerWithEvents(convMgr *conversation.Manager, aiSvc *ai.Servic
 				sess.Messages[len(sess.Messages)-1].ID != resumeTurnID {
 				err := fmt.Errorf("turno de retomada nao corresponde a ultima mensagem do CLI")
 				finishReceipt("", "", err.Error())
-				chunks <- adapter.StreamChunk{Error: err, Done: true}
+				sendStreamChunk(ctx, chunks, adapter.StreamChunk{Error: err, Done: true})
 				return
 			}
 			userMessage = sess.Messages[len(sess.Messages)-1]
@@ -1165,13 +1174,13 @@ func makeStreamHandlerWithEvents(convMgr *conversation.Manager, aiSvc *ai.Servic
 			if err != nil {
 				wrapped := fmt.Errorf("retomada bloqueada: %w", err)
 				finishReceipt("", "", wrapped.Error())
-				chunks <- adapter.StreamChunk{Error: wrapped, Done: true}
+				sendStreamChunk(ctx, chunks, adapter.StreamChunk{Error: wrapped, Done: true})
 				return
 			}
 			turnCtx, err = turns.ResumeTurn(ctx, sess.ID, userMessage.ID)
 			if err != nil {
 				finishReceipt("", "", err.Error())
-				chunks <- adapter.StreamChunk{Error: err, Done: true}
+				sendStreamChunk(ctx, chunks, adapter.StreamChunk{Error: err, Done: true})
 				return
 			}
 			turnCtx = ai.WithResumeTurnCheckpoint(turnCtx, turns, scope, userMessage.ID)
@@ -1179,13 +1188,13 @@ func makeStreamHandlerWithEvents(convMgr *conversation.Manager, aiSvc *ai.Servic
 			history, err = prepareSessionHistory(ctx, convMgr, aiSvc, mem, scope, sess)
 			if err != nil {
 				finishReceipt("", "", err.Error())
-				chunks <- adapter.StreamChunk{Error: err, Done: true}
+				sendStreamChunk(ctx, chunks, adapter.StreamChunk{Error: err, Done: true})
 				return
 			}
 			userMessage, err = convMgr.AddUserMessageDurable(ctx, sess, msg.Text)
 			if err != nil {
 				finishReceipt("", "", err.Error())
-				chunks <- adapter.StreamChunk{Error: err, Done: true}
+				sendStreamChunk(ctx, chunks, adapter.StreamChunk{Error: err, Done: true})
 				return
 			}
 			turnCtx = turns.BeginTurn(ctx, sess.ID, userMessage.ID)
@@ -1216,6 +1225,10 @@ func makeStreamHandlerWithEvents(convMgr *conversation.Manager, aiSvc *ai.Servic
 			})
 		}
 		var toolSteps, toolFailures atomic.Int64
+		if !sendStreamChunk(ctx, chunks, adapter.StreamChunk{SessionPersisted: true}) {
+			return
+		}
+
 		turnCtx = ai.WithToolEventCallback(turnCtx, func(ev ai.ToolEvent) {
 			if ev.Type == ai.ToolEventStart {
 				toolSteps.Add(1)
@@ -1225,7 +1238,7 @@ func makeStreamHandlerWithEvents(convMgr *conversation.Manager, aiSvc *ai.Servic
 			}
 			appendToolTrace(trace, scope, userMessage.ID, ev, logger)
 			ver, seq := recordEvent(toolEventJournalPayload(ev))
-			chunks <- adapter.StreamChunk{
+			sendStreamChunk(ctx, chunks, adapter.StreamChunk{
 				EventVersion:  ver,
 				EventSequence: seq,
 				ToolEvent: &adapter.ToolEventInfo{
@@ -1237,7 +1250,7 @@ func makeStreamHandlerWithEvents(convMgr *conversation.Manager, aiSvc *ai.Servic
 					Error:    ev.Error,
 					Elapsed:  ev.Elapsed,
 				},
-			}
+			})
 		})
 		defer func() {
 			if err := turns.FinishTurn(turnCtx); err != nil {
@@ -1264,7 +1277,7 @@ func makeStreamHandlerWithEvents(convMgr *conversation.Manager, aiSvc *ai.Servic
 				"sessionUpdate": "agent_message_chunk",
 				"content":       map[string]string{"type": "text", "text": delta},
 			})
-			chunks <- adapter.StreamChunk{Delta: delta, EventVersion: ver, EventSequence: seq}
+			sendStreamChunk(ctx, chunks, adapter.StreamChunk{Delta: delta, EventVersion: ver, EventSequence: seq})
 		}
 		streamCallback := func(delta string) {
 			emitDelta(delta)
@@ -1306,7 +1319,7 @@ func makeStreamHandlerWithEvents(convMgr *conversation.Manager, aiSvc *ai.Servic
 			}
 			ver, seq := recordEvent(map[string]any{"sessionUpdate": "turn_complete", "stopReason": reason, "error": err.Error()})
 			finishReceipt(reason, streamedText.String(), err.Error())
-			chunks <- adapter.StreamChunk{Error: err, Done: true, EventVersion: ver, EventSequence: seq}
+			sendStreamChunk(ctx, chunks, adapter.StreamChunk{Error: err, Done: true, EventVersion: ver, EventSequence: seq})
 			return
 		}
 		promptTokens, completionTokens := resp.PromptTokens, resp.CompletionTokens
@@ -1354,30 +1367,30 @@ func makeStreamHandlerWithEvents(convMgr *conversation.Manager, aiSvc *ai.Servic
 			}
 			if err := flushSteering(); err != nil {
 				finishReceipt("", resp.Content, err.Error())
-				chunks <- adapter.StreamChunk{Error: err, Done: true}
+				sendStreamChunk(ctx, chunks, adapter.StreamChunk{Error: err, Done: true})
 				return
 			}
 			if err := convMgr.AddAssistantMessage(ctx, sess, resp.Content); err != nil {
 				finishReceipt("", resp.Content, err.Error())
-				chunks <- adapter.StreamChunk{Error: err, Done: true}
+				sendStreamChunk(ctx, chunks, adapter.StreamChunk{Error: err, Done: true})
 				return
 			}
 			if err := turns.FinishTurn(turnCtx); err != nil {
 				finishReceipt("", resp.Content, err.Error())
-				chunks <- adapter.StreamChunk{Error: err, Done: true}
+				sendStreamChunk(ctx, chunks, adapter.StreamChunk{Error: err, Done: true})
 				return
 			}
 			repairHistory, err := prepareSessionHistory(ctx, convMgr, aiSvc, mem, scope, sess)
 			if err != nil {
 				finishReceipt("", resp.Content, err.Error())
-				chunks <- adapter.StreamChunk{Error: err, Done: true}
+				sendStreamChunk(ctx, chunks, adapter.StreamChunk{Error: err, Done: true})
 				return
 			}
 			repairPrompt := "As verificações automáticas falharam após sua alteração. Corrija as falhas e verifique novamente. Saída:\n" + report
 			userMessage, err = convMgr.AddUserMessageDurable(ctx, sess, repairPrompt)
 			if err != nil {
 				finishReceipt("", resp.Content, err.Error())
-				chunks <- adapter.StreamChunk{Error: err, Done: true}
+				sendStreamChunk(ctx, chunks, adapter.StreamChunk{Error: err, Done: true})
 				return
 			}
 			autofixTurnIDs = append(autofixTurnIDs, userMessage.ID)
@@ -1394,10 +1407,10 @@ func makeStreamHandlerWithEvents(convMgr *conversation.Manager, aiSvc *ai.Servic
 				}
 				appendToolTrace(trace, scope, userMessage.ID, ev, logger)
 				ver, seq := recordEvent(toolEventJournalPayload(ev))
-				chunks <- adapter.StreamChunk{EventVersion: ver, EventSequence: seq, ToolEvent: &adapter.ToolEventInfo{
+				sendStreamChunk(ctx, chunks, adapter.StreamChunk{EventVersion: ver, EventSequence: seq, ToolEvent: &adapter.ToolEventInfo{
 					Type: adapter.ToolEventType(ev.Type), ToolName: ev.ToolName, ToolID: ev.ToolID,
 					Args: ev.Args, Result: ev.Result, Error: ev.Error, Elapsed: ev.Elapsed,
-				}}
+				}})
 			})
 			turnCtx = ai.WithSteeringObserver(turnCtx, func(message string) {
 				steeringMessages = append(steeringMessages, message)
@@ -1416,7 +1429,7 @@ func makeStreamHandlerWithEvents(convMgr *conversation.Manager, aiSvc *ai.Servic
 				}
 				ver, seq := recordEvent(map[string]any{"sessionUpdate": "turn_complete", "stopReason": reason, "error": err.Error()})
 				finishReceipt(reason, streamedText.String(), err.Error())
-				chunks <- adapter.StreamChunk{Error: err, Done: true, EventVersion: ver, EventSequence: seq}
+				sendStreamChunk(ctx, chunks, adapter.StreamChunk{Error: err, Done: true, EventVersion: ver, EventSequence: seq})
 				return
 			}
 			promptTokens += resp.PromptTokens
@@ -1424,14 +1437,14 @@ func makeStreamHandlerWithEvents(convMgr *conversation.Manager, aiSvc *ai.Servic
 		}
 		if err := flushSteering(); err != nil {
 			finishReceipt("", resp.Content, err.Error())
-			chunks <- adapter.StreamChunk{Error: err, Done: true}
+			sendStreamChunk(ctx, chunks, adapter.StreamChunk{Error: err, Done: true})
 			return
 		}
 		// Finalize checkpoint before running the /autofix-pr rollback gate and
 		// before publishing the conversation snapshot.
 		if err := turns.FinishTurn(turnCtx); err != nil {
 			finishReceipt("", resp.Content, err.Error())
-			chunks <- adapter.StreamChunk{Error: err, Done: true}
+			sendStreamChunk(ctx, chunks, adapter.StreamChunk{Error: err, Done: true})
 			return
 		}
 		if forceChecks {
@@ -1442,7 +1455,7 @@ func makeStreamHandlerWithEvents(convMgr *conversation.Manager, aiSvc *ai.Servic
 		}
 		if err := convMgr.AddAssistantMessage(ctx, sess, resp.Content); err != nil {
 			finishReceipt("", resp.Content, err.Error())
-			chunks <- adapter.StreamChunk{Error: err, Done: true}
+			sendStreamChunk(ctx, chunks, adapter.StreamChunk{Error: err, Done: true})
 			return
 		}
 		revision := ""
@@ -1450,7 +1463,7 @@ func makeStreamHandlerWithEvents(convMgr *conversation.Manager, aiSvc *ai.Servic
 			revision, err = guard.PublishSnapshot(sess, aiSvc.ActiveAgent())
 			if err != nil {
 				finishReceipt("", resp.Content, err.Error())
-				chunks <- adapter.StreamChunk{Error: err, Done: true}
+				sendStreamChunk(ctx, chunks, adapter.StreamChunk{Error: err, Done: true})
 				return
 			}
 			// The TUI may start a queued turn as soon as it reads Done. Release
@@ -1459,7 +1472,7 @@ func makeStreamHandlerWithEvents(convMgr *conversation.Manager, aiSvc *ai.Servic
 			guard = nil
 			if closeErr != nil {
 				finishReceipt("", resp.Content, closeErr.Error())
-				chunks <- adapter.StreamChunk{Error: closeErr, Done: true}
+				sendStreamChunk(ctx, chunks, adapter.StreamChunk{Error: closeErr, Done: true})
 				return
 			}
 		}
@@ -1469,8 +1482,8 @@ func makeStreamHandlerWithEvents(convMgr *conversation.Manager, aiSvc *ai.Servic
 		}
 		doneVer, doneSeq := recordEvent(map[string]any{"sessionUpdate": "turn_complete", "stopReason": "end_turn"})
 		finishReceipt("end_turn", finalText, "")
-		chunks <- adapter.StreamChunk{Done: true, EventVersion: doneVer, EventSequence: doneSeq, SessionRevision: revision,
-			Usage: turnUsage(aiSvc, promptTokens, completionTokens, int(toolSteps.Load()), int(toolFailures.Load()))}
+		sendStreamChunk(ctx, chunks, adapter.StreamChunk{Done: true, EventVersion: doneVer, EventSequence: doneSeq, SessionRevision: revision,
+			Usage: turnUsage(aiSvc, promptTokens, completionTokens, int(toolSteps.Load()), int(toolFailures.Load()))})
 	}
 }
 
@@ -1773,17 +1786,28 @@ func run(ctx context.Context, cfg *config.Config, configPath string, sqliteDB *d
 	}
 	sys.Orchestrator.SetAuditStore(auditStore)
 	tool.RegisterAuditTool(sys.ToolRegistry, auditStore)
-	taskQueue, err := taskqueue.Open(filepath.Join(cfg.Data.Dir, "taskqueue.db"))
+	taskQueue, err := openTaskQueueForRuntime(cfg.Data.Dir)
 	if err != nil {
-		return fmt.Errorf("opening task queue: %w", err)
+		return err
 	}
-	defer taskQueue.Close()
-	planStore, err := taskplan.Open(cfg.Data.Dir)
-	if err != nil {
-		return fmt.Errorf("opening planned tasks: %w", err)
+	var planStore *taskplan.Store
+	if taskQueue != nil {
+		defer func() {
+			if err := taskQueue.Close(); err != nil {
+				logger.Warn("task queue close failed", "error", err)
+			}
+		}()
+		planStore, err = taskplan.Open(cfg.Data.Dir)
+		if err != nil {
+			return fmt.Errorf("opening planned tasks: %w", err)
+		}
+		defer func() {
+			if err := planStore.Close(); err != nil {
+				logger.Warn("planned tasks close failed", "error", err)
+			}
+		}()
+		tool.RegisterPlanTaskTools(sys.ToolRegistry, planStore, taskQueue)
 	}
-	defer planStore.Close()
-	tool.RegisterPlanTaskTools(sys.ToolRegistry, planStore, taskQueue)
 
 	tool.RegisterAdvancedTools(sys.ToolRegistry, ".")
 	tool.RegisterCodeSearchTool(sys.ToolRegistry, codeSearch, ".")
@@ -1833,7 +1857,9 @@ func run(ctx context.Context, cfg *config.Config, configPath string, sqliteDB *d
 		return fmt.Errorf("opening skill evolution: %w", err)
 	}
 	defer evolutionStore.Close()
-	tool.RegisterTaskQueueTool(sys.ToolRegistry, taskQueue, evolutionStore)
+	if taskQueue != nil {
+		tool.RegisterTaskQueueTool(sys.ToolRegistry, taskQueue, evolutionStore)
+	}
 	skills.SetRegistrationGuard(func(name string) error {
 		return evolutionStore.ProtectAppliedSkillName(ctx, name)
 	})
@@ -1981,6 +2007,14 @@ func run(ctx context.Context, cfg *config.Config, configPath string, sqliteDB *d
 	}()
 
 	restoredSession, currentSessionID := loadRestoredSession(sessRestorer, sessStorage, continueSession, resumeSessionID, logger)
+	if headlessPrompt != "" && os.Getenv("POLYPOD_EXTERNAL_JOBS") == "1" {
+		if gatewaySession := os.Getenv("POLYPOD_HEADLESS_SESSION"); gatewaySession != "" {
+			// The E3 gateway owns conversation identity. A generated local CLI
+			// snapshot must never replace it or inject another caller's history.
+			restoredSession = nil
+			currentSessionID = gatewaySession
+		}
+	}
 
 	// Preserve message identities when resuming so turn checkpoints remain
 	// addressable after a process restart. A newer durable conversation snapshot
@@ -2093,26 +2127,29 @@ func run(ctx context.Context, cfg *config.Config, configPath string, sqliteDB *d
 	if err := mcpMgr.SetResourceWakeStore(filepath.Join(cfg.Data.Dir, "mcp-resource-wakes.json")); err != nil {
 		return fmt.Errorf("initializing durable MCP resource wakes: %w", err)
 	}
-	mcpMgr.SetResourceUpdateHandler(func(wakeCtx context.Context, update mcp.ResourceUpdate) error {
-		_, err := taskQueue.Create(wakeCtx, taskqueue.CreateInput{
-			ID:          update.WakeID,
-			Title:       "Revisar recurso MCP: " + update.Server,
-			Prompt:      fmt.Sprintf("O recurso MCP assinado mudou. Servidor: %q; URI: %q; recebido: %s. Releia o recurso com read_mcp_resource, avalie a mudança, execute o trabalho pertinente e informe o resultado.", update.Server, update.URI, update.At.Format(time.RFC3339Nano)),
-			Priority:    0,
-			MaxAttempts: 3,
-			Channel:     "mcp_resource",
-			Owner:       "owner",
-		})
-		if err != nil && update.WakeID != "" {
-			lookupCtx, cancelLookup := context.WithTimeout(context.Background(), 2*time.Second)
-			_, getErr := taskQueue.Get(lookupCtx, update.WakeID)
-			cancelLookup()
-			if getErr == nil {
-				return nil
+	if taskQueue != nil {
+		mcpMgr.SetResourceUpdateHandler(func(wakeCtx context.Context, update mcp.ResourceUpdate) error {
+			_, err := taskQueue.Create(wakeCtx, taskqueue.CreateInput{
+				ID:          update.WakeID,
+				Title:       "Revisar recurso MCP: " + update.Server,
+				Prompt:      fmt.Sprintf("O recurso MCP assinado mudou. Servidor: %q; URI: %q; recebido: %s. Releia o recurso com read_mcp_resource, avalie a mudança, execute o trabalho pertinente e informe o resultado.", update.Server, update.URI, update.At.Format(time.RFC3339Nano)),
+				Priority:    0,
+				MaxAttempts: 3,
+				Channel:     "mcp_resource",
+				Owner:       "owner",
+			})
+			if err != nil && update.WakeID != "" {
+				lookupCtx, cancelLookup := context.WithTimeout(context.Background(), 2*time.Second)
+				_, getErr := taskQueue.Get(lookupCtx, update.WakeID)
+				cancelLookup()
+				if getErr == nil {
+					return nil
+				}
 			}
-		}
-		return err
-	}, mcp.ResourceWakeOptions{MinInterval: 30 * time.Second})
+			return err
+		}, mcp.ResourceWakeOptions{MinInterval: 30 * time.Second})
+	}
+
 	mcpMgr.SetElicitationHandler(func(qctx context.Context, req *mcp.ElicitationRequest) (*mcp.ElicitationResult, error) {
 		return mcp.PromptElicitation(qctx, req, func(askCtx context.Context, question string) (string, error) {
 			if sys.UserPromptHandler == nil {
@@ -2474,119 +2511,121 @@ func run(ctx context.Context, cfg *config.Config, configPath string, sqliteDB *d
 	// Background routines and one-off tasks share the same operational state.
 	// Serialize their full agent turns while leaving interactive messages free.
 	backgroundAgentGate := make(chan struct{}, 1)
-	taskQueue.SetHandler(func(taskCtx context.Context, task taskqueue.Task) (string, error) {
-		select {
-		case backgroundAgentGate <- struct{}{}:
-			defer func() { <-backgroundAgentGate }()
-		case <-taskCtx.Done():
-			return "", taskCtx.Err()
-		}
-		runID := fmt.Sprintf("%s:terminal:%d", task.ID, task.Attempts)
-		planned, beginErr := evolutionStore.BeginVerificationRun(taskCtx, "task", task.ID, runID)
-		if beginErr != nil {
-			logger.Warn("task verification baseline unavailable", "task_id", task.ID, "attempt", task.Attempts, "error", beginErr)
-		}
-		prompt := fmt.Sprintf("TAREFA PONTUAL: %s\nID: %s\nTentativa: %d\nObjetivo:\n%s\n\nExecute o objetivo completo e confira o resultado. Em uma retomada, confira primeiro se a tentativa anterior ja produziu o efeito desejado antes de repetir a acao.",
-			task.Title, task.ID, task.Attempts, task.Prompt)
-		if sys.TaskRegistry != nil {
-			taskWD := aiSvc.WorkingDir("task_queue", task.ID, task.ID, ".")
-			if absWD, absErr := filepath.Abs(taskWD); absErr == nil {
-				taskWD = absWD
+	if taskQueue != nil {
+		taskQueue.SetHandler(func(taskCtx context.Context, task taskqueue.Task) (string, error) {
+			select {
+			case backgroundAgentGate <- struct{}{}:
+				defer func() { <-backgroundAgentGate }()
+			case <-taskCtx.Done():
+				return "", taskCtx.Err()
 			}
-			if _, exists := sys.TaskRegistry.Get(task.ID); !exists {
-				sys.TaskRegistry.Register(&tasks.TaskState{
-					ID:          task.ID,
-					Type:        tasks.TaskTypeWorkflow,
-					Status:      tasks.StatusRunning,
-					Description: task.Title,
-					StartTime:   time.Now(),
-					AgentName:   aiSvc.ActiveAgent(),
-					Workspace:   taskWD,
-					Attempt:     task.Attempts,
-				})
-			} else {
-				sys.TaskRegistry.Update(task.ID, func(state *tasks.TaskState) {
-					state.Status = tasks.StatusRunning
-					state.Attempt = task.Attempts
-					state.Workspace = taskWD
-					state.Error = ""
-				})
+			runID := fmt.Sprintf("%s:terminal:%d", task.ID, task.Attempts)
+			planned, beginErr := evolutionStore.BeginVerificationRun(taskCtx, "task", task.ID, runID)
+			if beginErr != nil {
+				logger.Warn("task verification baseline unavailable", "task_id", task.ID, "attempt", task.Attempts, "error", beginErr)
 			}
-		}
-		turnCtx, toolTrace := evolution.WithToolTrace(taskCtx)
-		turnCtx = tool.WithRemoteDocumentScope(turnCtx, "task_queue", task.ID)
-		out, err := handler(turnCtx, bindDurableTurn(adapter.InMessage{
-			ID:        fmt.Sprintf("task-%s-%d", task.ID, task.Attempts),
-			Channel:   "task_queue",
-			UserID:    task.ID,
-			Text:      prompt,
-			Timestamp: time.Now(),
-		}))
-		if sys.TaskRegistry != nil {
-			now := time.Now()
-			sys.TaskRegistry.Update(task.ID, func(state *tasks.TaskState) {
-				if out.Usage != nil {
-					prevTools, prevTokens := 0, 0
-					if state.Progress != nil {
-						prevTools = state.Progress.ToolUseCount
-						prevTokens = state.Progress.TokenCount
-					}
-					progress := tasks.AgentProgress{
-						ToolUseCount: prevTools + out.Usage.Steps,
-						TokenCount:   prevTokens + out.Usage.TotalTokens,
-					}
-					if out.Usage.CostUSD != nil {
-						total := *out.Usage.CostUSD
-						if state.CostUSD != nil {
-							total += *state.CostUSD
-						}
-						state.CostUSD = &total
-						costCopy := total
-						progress.CostUSD = &costCopy
-					} else if state.CostUSD != nil {
-						costCopy := *state.CostUSD
-						progress.CostUSD = &costCopy
-					}
-					state.Progress = &progress
+			prompt := fmt.Sprintf("TAREFA PONTUAL: %s\nID: %s\nTentativa: %d\nObjetivo:\n%s\n\nExecute o objetivo completo e confira o resultado. Em uma retomada, confira primeiro se a tentativa anterior ja produziu o efeito desejado antes de repetir a acao.",
+				task.Title, task.ID, task.Attempts, task.Prompt)
+			if sys.TaskRegistry != nil {
+				taskWD := aiSvc.WorkingDir("task_queue", task.ID, task.ID, ".")
+				if absWD, absErr := filepath.Abs(taskWD); absErr == nil {
+					taskWD = absWD
 				}
-				if err != nil {
-					state.Error = err.Error()
-					if task.Attempts >= task.MaxAttempts {
-						state.Status = tasks.StatusFailed
-						state.EndTime = &now
-					} else {
-						state.Status = tasks.StatusPending
-					}
+				if _, exists := sys.TaskRegistry.Get(task.ID); !exists {
+					sys.TaskRegistry.Register(&tasks.TaskState{
+						ID:          task.ID,
+						Type:        tasks.TaskTypeWorkflow,
+						Status:      tasks.StatusRunning,
+						Description: task.Title,
+						StartTime:   time.Now(),
+						AgentName:   aiSvc.ActiveAgent(),
+						Workspace:   taskWD,
+						Attempt:     task.Attempts,
+					})
 				} else {
-					state.Status = tasks.StatusCompleted
-					state.EndTime = &now
-					state.Result = out.Text
-					state.Error = ""
+					sys.TaskRegistry.Update(task.ID, func(state *tasks.TaskState) {
+						state.Status = tasks.StatusRunning
+						state.Attempt = task.Attempts
+						state.Workspace = taskWD
+						state.Error = ""
+					})
 				}
-			})
-		}
-		if planned && (err == nil || task.Attempts >= task.MaxAttempts) {
-			// Capture the postcondition now. A delayed notification must never
-			// inspect a file that another run has since changed.
-			finishCtx, finishCancel := context.WithTimeout(context.Background(), 60*time.Second)
-			_, finishErr := evolutionStore.FinishVerificationRun(finishCtx, "task", task.ID, runID)
-			finishCancel()
-			if finishErr != nil {
-				logger.Warn("task verification final state unavailable", "task_id", task.ID, "attempt", task.Attempts, "error", finishErr)
 			}
-			// The terminal notice uses this stable key. Save before the queue
-			// persists its result so a retried notice can recover the trace.
-			traceCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			traceErr := evolutionStore.SaveToolTrace(traceCtx, "task", runID, toolTrace.Names())
-			cancel()
-			if traceErr != nil {
-				logger.Warn("task tool trace unavailable", "task_id", task.ID, "attempt", task.Attempts, "error", traceErr)
+			turnCtx, toolTrace := evolution.WithToolTrace(taskCtx)
+			turnCtx = tool.WithRemoteDocumentScope(turnCtx, "task_queue", task.ID)
+			out, err := handler(turnCtx, bindDurableTurn(adapter.InMessage{
+				ID:        fmt.Sprintf("task-%s-%d", task.ID, task.Attempts),
+				Channel:   "task_queue",
+				UserID:    task.ID,
+				Text:      prompt,
+				Timestamp: time.Now(),
+			}))
+			if sys.TaskRegistry != nil {
+				now := time.Now()
+				sys.TaskRegistry.Update(task.ID, func(state *tasks.TaskState) {
+					if out.Usage != nil {
+						prevTools, prevTokens := 0, 0
+						if state.Progress != nil {
+							prevTools = state.Progress.ToolUseCount
+							prevTokens = state.Progress.TokenCount
+						}
+						progress := tasks.AgentProgress{
+							ToolUseCount: prevTools + out.Usage.Steps,
+							TokenCount:   prevTokens + out.Usage.TotalTokens,
+						}
+						if out.Usage.CostUSD != nil {
+							total := *out.Usage.CostUSD
+							if state.CostUSD != nil {
+								total += *state.CostUSD
+							}
+							state.CostUSD = &total
+							costCopy := total
+							progress.CostUSD = &costCopy
+						} else if state.CostUSD != nil {
+							costCopy := *state.CostUSD
+							progress.CostUSD = &costCopy
+						}
+						state.Progress = &progress
+					}
+					if err != nil {
+						state.Error = err.Error()
+						if task.Attempts >= task.MaxAttempts {
+							state.Status = tasks.StatusFailed
+							state.EndTime = &now
+						} else {
+							state.Status = tasks.StatusPending
+						}
+					} else {
+						state.Status = tasks.StatusCompleted
+						state.EndTime = &now
+						state.Result = out.Text
+						state.Error = ""
+					}
+				})
 			}
+			if planned && (err == nil || task.Attempts >= task.MaxAttempts) {
+				// Capture the postcondition now. A delayed notification must never
+				// inspect a file that another run has since changed.
+				finishCtx, finishCancel := context.WithTimeout(context.Background(), 60*time.Second)
+				_, finishErr := evolutionStore.FinishVerificationRun(finishCtx, "task", task.ID, runID)
+				finishCancel()
+				if finishErr != nil {
+					logger.Warn("task verification final state unavailable", "task_id", task.ID, "attempt", task.Attempts, "error", finishErr)
+				}
+				// The terminal notice uses this stable key. Save before the queue
+				// persists its result so a retried notice can recover the trace.
+				traceCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				traceErr := evolutionStore.SaveToolTrace(traceCtx, "task", runID, toolTrace.Names())
+				cancel()
+				if traceErr != nil {
+					logger.Warn("task tool trace unavailable", "task_id", task.ID, "attempt", task.Attempts, "error", traceErr)
+				}
+			}
+			return out.Text, err
+		})
+		if err := planStore.ReconcileExecutions(ctx, taskQueue); err != nil {
+			logger.Warn("planned execution reconciliation incomplete", "error", err)
 		}
-		return out.Text, err
-	})
-	if err := planStore.ReconcileExecutions(ctx, taskQueue); err != nil {
-		logger.Warn("planned execution reconciliation incomplete", "error", err)
 	}
 
 	// Optional remote human relay for questions and notifications. Credentials
@@ -2897,55 +2936,58 @@ func run(ctx context.Context, cfg *config.Config, configPath string, sqliteDB *d
 			}
 		}()
 	}
-	taskQueue.SetNotifier(func(noticeCtx context.Context, notice taskqueue.Notice) error {
-		label := fmt.Sprintf("Tarefa %s", notice.TaskID)
-		if notice.Channel == "plan" {
-			queued, err := taskQueue.Get(noticeCtx, notice.TaskID)
-			if err != nil {
-				return fmt.Errorf("consultando execução do plano: %w", err)
+	if taskQueue != nil {
+		taskQueue.SetNotifier(func(noticeCtx context.Context, notice taskqueue.Notice) error {
+			label := fmt.Sprintf("Tarefa %s", notice.TaskID)
+			if notice.Channel == "plan" {
+				queued, err := taskQueue.Get(noticeCtx, notice.TaskID)
+				if err != nil {
+					return fmt.Errorf("consultando execução do plano: %w", err)
+				}
+				planned, err := planStore.SyncExecution(noticeCtx, queued)
+				if err != nil {
+					return fmt.Errorf("atualizando resultado do plano: %w", err)
+				}
+				label = fmt.Sprintf("Plano %s (execução %s)", planned.ID, notice.TaskID)
 			}
-			planned, err := planStore.SyncExecution(noticeCtx, queued)
-			if err != nil {
-				return fmt.Errorf("atualizando resultado do plano: %w", err)
+			message := fmt.Sprintf("%s concluiu com status %s.", label, notice.Status)
+			if notice.Error != "" {
+				message += " Erro: " + notice.Error
+			} else if strings.TrimSpace(notice.Result) != "" {
+				message += " Resultado: " + notice.Result
 			}
-			label = fmt.Sprintf("Plano %s (execução %s)", planned.ID, notice.TaskID)
-		}
-		message := fmt.Sprintf("%s concluiu com status %s.", label, notice.Status)
-		if notice.Error != "" {
-			message += " Erro: " + notice.Error
-		} else if strings.TrimSpace(notice.Result) != "" {
-			message += " Resultado: " + notice.Result
-		}
-		if _, err := humanStore.EnqueueOutboundOnce("task_queue", "owner", message, notice.TaskID, notice.Key); err != nil {
-			return err
-		}
-		heartbeat.Wake()
-		planned, err := evolutionStore.HasVerificationPlan(noticeCtx, "task", notice.TaskID)
-		if err != nil {
-			return fmt.Errorf("checking task verification plan: %w", err)
-		}
-		if !planned {
+			if _, err := humanStore.EnqueueOutboundOnce("task_queue", "owner", message, notice.TaskID, notice.Key); err != nil {
+				return err
+			}
+			heartbeat.Wake()
+			planned, err := evolutionStore.HasVerificationPlan(noticeCtx, "task", notice.TaskID)
+			if err != nil {
+				return fmt.Errorf("checking task verification plan: %w", err)
+			}
+			if !planned {
+				return nil
+			}
+			attempts, err := taskQueue.History(noticeCtx, notice.TaskID)
+			if err != nil {
+				return fmt.Errorf("loading task attempts for verification: %w", err)
+			}
+			var startedAt time.Time
+			for _, attempt := range attempts {
+				if attempt.StartedAt <= 0 {
+					continue
+				}
+				started := time.UnixMilli(attempt.StartedAt)
+				if startedAt.IsZero() || started.Before(startedAt) {
+					startedAt = started
+				}
+			}
+			if _, _, err := evolutionStore.VerifyAndRecordAt(noticeCtx, "task", notice.TaskID, notice.Key, nil, startedAt); err != nil {
+				return fmt.Errorf("verifying task result: %w", err)
+			}
 			return nil
-		}
-		attempts, err := taskQueue.History(noticeCtx, notice.TaskID)
-		if err != nil {
-			return fmt.Errorf("loading task attempts for verification: %w", err)
-		}
-		var startedAt time.Time
-		for _, attempt := range attempts {
-			if attempt.StartedAt <= 0 {
-				continue
-			}
-			started := time.UnixMilli(attempt.StartedAt)
-			if startedAt.IsZero() || started.Before(startedAt) {
-				startedAt = started
-			}
-		}
-		if _, _, err := evolutionStore.VerifyAndRecordAt(noticeCtx, "task", notice.TaskID, notice.Key, nil, startedAt); err != nil {
-			return fmt.Errorf("verifying task result: %w", err)
-		}
-		return nil
-	})
+		})
+	}
+
 	heartbeat.Start(ctx)
 	defer heartbeat.Stop()
 	if cfg.Webhook.Enabled {
@@ -2959,8 +3001,10 @@ func run(ctx context.Context, cfg *config.Config, configPath string, sqliteDB *d
 		defer webhookIngress.Stop()
 		logger.Info("webhook ingress active", "listen", cfg.Webhook.Listen)
 	}
-	taskQueue.Start(ctx)
-	defer taskQueue.Stop()
+	if taskQueue != nil {
+		taskQueue.Start(ctx)
+		defer taskQueue.Stop()
+	}
 	if whatsappQuestions != nil {
 		go whatsappQuestions.Run(ctx)
 	}
@@ -3223,7 +3267,9 @@ func run(ctx context.Context, cfg *config.Config, configPath string, sqliteDB *d
 	cliCh.SetCommandRegistry(sys.Commands)
 	cliCh.SetTurnCheckpointManager(turnCheckpoint)
 	cliCh.SetTaskRegistry(sys.TaskRegistry)
-	cliCh.SetTaskQueue(taskQueue)
+	if taskQueue != nil {
+		cliCh.SetTaskQueue(taskQueue)
+	}
 	cliCh.SetSessionEmbedder(embedder)
 	cliCh.SetCodeSearch(codeSearch)
 	cliCh.SetSessionMemory(sessionMemory)

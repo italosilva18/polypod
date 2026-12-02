@@ -20,6 +20,10 @@ func runGitForTest(t *testing.T, dir string, args ...string) {
 
 func TestRunWorktreeArena_SelectsVerifiedWinnerAndCleansWorktrees(t *testing.T) {
 	ctx := context.Background()
+	goBinary, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatal(err)
+	}
 	repo := t.TempDir()
 
 	runGitForTest(t, repo, "init")
@@ -44,7 +48,7 @@ func TestRunWorktreeArena_SelectsVerifiedWinnerAndCleansWorktrees(t *testing.T) 
 		RepoDir:     repo,
 		Task:        "Corrigir função Add em calc.go",
 		Strategies:  []string{"Candidato 1 (quebra teste)", "Candidato 2 (corrige bug)"},
-		VerifierCmd: "/usr/local/go/bin/go test ./...",
+		VerifierCmd: "'" + strings.ReplaceAll(goBinary, "'", "'\"'\"'") + "' test ./...",
 		ApplyWinner: true,
 		Runner: func(_ context.Context, index int, worktreeDir string, _ string) (string, error) {
 			target := filepath.Join(worktreeDir, "calc.go")
