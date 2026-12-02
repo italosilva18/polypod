@@ -897,6 +897,7 @@ func makeHandlerWithChecks(convMgr *conversation.Manager, aiSvc *ai.Service, mem
 			if ctx.Err() != nil {
 				reason = "cancelled"
 			}
+			logger.Error("turn failed", "channel", msg.Channel, "session", eventScope, "reason", reason, "error", errMsg)
 			recordEvent(map[string]any{"sessionUpdate": "turn_complete", "stopReason": reason, "error": errMsg})
 			finishReceipt(reason, "", errMsg)
 			return adapter.OutMessage{Text: "Erro ao processar: " + err.Error()}, err
@@ -1324,6 +1325,7 @@ func makeStreamHandlerWithEvents(convMgr *conversation.Manager, aiSvc *ai.Servic
 			if ctx.Err() != nil {
 				reason = "cancelled"
 			}
+			logger.Error("stream turn failed", "channel", msg.Channel, "session", eventScope, "reason", reason, "error", err.Error())
 			ver, seq := recordEvent(map[string]any{"sessionUpdate": "turn_complete", "stopReason": reason, "error": err.Error()})
 			finishReceipt(reason, streamedText.String(), err.Error())
 			sendStreamChunk(ctx, chunks, adapter.StreamChunk{Error: err, Done: true, EventVersion: ver, EventSequence: seq})

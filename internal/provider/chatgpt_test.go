@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -155,5 +158,115 @@ func TestChatGPTDoesNotRetryAfterToolOrTextEmissionOrClientError(t *testing.T) {
 	}
 	if attempts != 1 {
 		t.Fatalf("retried on 400 client error: attempts=%d", attempts)
+	}
+}
+
+func TestSSESanitizingReaderDropsKeepAlivesAndEmptyEvents(t *testing.T) {
+	raw := strings.Join([]string{
+		"",
+		": keep-alive",
+		"",
+		": ping\r",
+		"\r",
+		"event: ping",
+		"",
+		"data:",
+		"",
+		"data:   ",
+		"",
+		"event: response.output_text.delta",
+		": interleaved comment",
+		`data: {"type":"response.output_text.delta","delta":"ok"}`,
+		"",
+		"data: [DONE]",
+		"",
+		`data: {"type":"trailing"}`,
+	}, "\n")
+
+	r := newSSESanitizingReader(io.NopCloser(strings.NewReader(raw)))
+	gotBytes, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("ReadAll error: %v", err)
+	}
+	got := string(gotBytes)
+	want := "event: response.output_text.delta\n" +
+		`data: {"type":"response.output_text.delta","delta":"ok"}` + "\n\n" +
+		"data: [DONE]\n\n" +
+		`data: {"type":"trailing"}` + "\n\n"
+	if got != want {
+		t.Fatalf("sanitized SSE mismatch:\ngot:  %q\nwant: %q", got, want)
+	}
+}
+
+func TestChatGPTStreamSurvivesSSEKeepAliveCommentsEndToEnd(t *testing.T) {
+	ssePayload := "" +
+		": keep-alive\n\n" +
+		"\r\n\r\n" +
+		"event: ping\n\n" +
+		"data:   \n\n" +
+		"event: response.output_text.delta\n" +
+		"data: {\"type\":\"response.output_text.delta\",\"delta\":\"Ola \"}\n\n" +
+		": keep-alive mid-stream\n\n" +
+		"event: response.output_text.delta\n" +
+		"data: {\"type\":\"response.output_text.delta\",\"delta\":\"E3\"}\n\n" +
+		": keep-alive before completed\n\n" +
+		"event: response.completed\n" +
+		"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Ola E3\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n" +
+		"data: [DONE]\n\n"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, ssePayload)
+	}))
+	defer srv.Close()
+
+	p := &ChatGPT{
+		tokenSource: func(context.Context) (string, error) { return "test-token", nil },
+		baseURL:     srv.URL,
+		httpClient:  srv.Client(),
+	}
+
+	var deltas []string
+	resp, err := p.ChatStream(context.Background(), ChatRequest{
+		Model:    "gpt-6.1-sol",
+		Messages: []Message{{Role: "user", Content: "ping"}},
+	}, func(d StreamDelta) {
+		if d.Content != "" {
+			deltas = append(deltas, d.Content)
+		}
+	})
+	if err != nil {
+		t.Fatalf("ChatStream failed on SSE with keep-alive comments: %v", err)
+	}
+	if resp.Content != "Ola E3" {
+		t.Fatalf("content = %q, want %q", resp.Content, "Ola E3")
+	}
+	if strings.Join(deltas, "") != "Ola E3" {
+		t.Fatalf("deltas = %v, want Ola E3", deltas)
+	}
+	if resp.TotalTokens != 15 {
+		t.Fatalf("totalTokens = %d, want 15", resp.TotalTokens)
+	}
+}
+
+func TestChatGPTRetriesUnexpectedEndOfJSONInputBeforeEmission(t *testing.T) {
+	attempts := 0
+	p := &ChatGPT{
+		retryBackoff: time.Millisecond,
+		streamOnceFn: func(ctx context.Context, req ChatRequest, cb StreamCallback, itemReady func(int64, *ToolCall)) (*ChatResponse, error) {
+			attempts++
+			if attempts < 4 {
+				return nil, fmt.Errorf("ChatGPT Responses stream: unexpected end of JSON input")
+			}
+			return &ChatResponse{Content: "recovered"}, nil
+		},
+	}
+	resp, err := p.ChatStream(context.Background(), ChatRequest{Model: "gpt-6.1-sol"}, nil)
+	if err != nil {
+		t.Fatalf("expected retry recovery, got error: %v", err)
+	}
+	if resp.Content != "recovered" || attempts != 4 {
+		t.Fatalf("resp=%+v attempts=%d", resp, attempts)
 	}
 }

@@ -1,12 +1,16 @@
 package provider
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,6 +29,136 @@ type ChatGPT struct {
 	tokenSource  TokenSource
 	streamOnceFn func(context.Context, ChatRequest, StreamCallback, func(int64, *ToolCall)) (*ChatResponse, error)
 	retryBackoff time.Duration
+	baseURL      string
+	httpClient   *http.Client
+}
+
+var defaultChatGPTHTTPClient = &http.Client{
+	Transport: &sseKeepAliveSanitizingTransport{base: http.DefaultTransport},
+}
+
+func (p *ChatGPT) streamingHTTPClient() *http.Client {
+	if p.httpClient == nil {
+		return defaultChatGPTHTTPClient
+	}
+	if _, ok := p.httpClient.Transport.(*sseKeepAliveSanitizingTransport); ok {
+		return p.httpClient
+	}
+	base := p.httpClient.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	clone := *p.httpClient
+	clone.Transport = &sseKeepAliveSanitizingTransport{base: base}
+	return &clone
+}
+
+// sseKeepAliveSanitizingTransport strips SSE comment/keepalive and empty
+// events before openai-go's ssestream decoder reads them. openai-go v3.22
+// dispatches empty Event.Data on blank lines following ": keep-alive" comments
+// or bare keepalive frames, which causes json.Unmarshal to fail with
+// "unexpected end of JSON input" mid-stream during long reasoning turns.
+type sseKeepAliveSanitizingTransport struct {
+	base http.RoundTripper
+}
+
+func (t *sseKeepAliveSanitizingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	resp, err := base.RoundTrip(req)
+	if err != nil || resp == nil || resp.Body == nil {
+		return resp, err
+	}
+	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		resp.Body = newSSESanitizingReader(resp.Body)
+	}
+	return resp, nil
+}
+
+type sseSanitizingReader struct {
+	rc       io.ReadCloser
+	br       *bufio.Reader
+	eventBuf bytes.Buffer
+	hasData  bool
+	pending  []byte
+	eof      bool
+	readErr  error
+}
+
+func newSSESanitizingReader(rc io.ReadCloser) io.ReadCloser {
+	return &sseSanitizingReader{
+		rc: rc,
+		br: bufio.NewReaderSize(rc, 64*1024),
+	}
+}
+
+func (r *sseSanitizingReader) Read(p []byte) (int, error) {
+	for len(r.pending) == 0 {
+		if r.readErr != nil {
+			return 0, r.readErr
+		}
+		if r.eof {
+			return 0, io.EOF
+		}
+		line, err := r.br.ReadBytes('\n')
+		if len(line) > 0 {
+			r.consumeLine(line)
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				r.eof = true
+				r.flushEvent(true)
+			} else {
+				r.readErr = err
+			}
+		}
+	}
+	n := copy(p, r.pending)
+	r.pending = r.pending[n:]
+	if len(r.pending) == 0 {
+		r.pending = nil
+	}
+	return n, nil
+}
+
+func (r *sseSanitizingReader) consumeLine(line []byte) {
+	trimmed := bytes.TrimRight(line, "\r\n")
+	if len(trimmed) == 0 {
+		r.flushEvent(false)
+		return
+	}
+	// SSE comment lines (e.g. ": keep-alive", ": ping", ":") carry no data.
+	if trimmed[0] == ':' {
+		return
+	}
+	if bytes.HasPrefix(trimmed, []byte("data:")) {
+		if len(bytes.TrimSpace(trimmed[len("data:"):])) > 0 {
+			r.hasData = true
+		}
+	}
+	r.eventBuf.Write(trimmed)
+	r.eventBuf.WriteByte('\n')
+}
+
+func (r *sseSanitizingReader) flushEvent(atEOF bool) {
+	if !r.hasData {
+		r.eventBuf.Reset()
+		return
+	}
+	// Ensure trailing blank line so ssestream.eventStreamDecoder dispatches
+	// the buffered event immediately (including final events right before EOF).
+	r.eventBuf.WriteByte('\n')
+	if atEOF || r.eventBuf.Len() > 0 {
+		r.pending = append(r.pending[:0], r.eventBuf.Bytes()...)
+	}
+	r.eventBuf.Reset()
+	r.hasData = false
+}
+
+func (r *sseSanitizingReader) Close() error {
+	return r.rc.Close()
 }
 
 func NewChatGPT(tokenSource TokenSource) *ChatGPT { return &ChatGPT{tokenSource: tokenSource} }
@@ -69,9 +203,9 @@ func (p *ChatGPT) chatStream(
 	}
 	baseDelay := p.retryBackoff
 	if baseDelay <= 0 {
-		baseDelay = 400 * time.Millisecond
+		baseDelay = 500 * time.Millisecond
 	}
-	const maxAttempts = 3
+	const maxAttempts = 4
 	rotatedAccount := false
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
@@ -114,6 +248,9 @@ func (p *ChatGPT) chatStream(
 			return nil, err
 		}
 		delay := baseDelay << attempt
+		if retryAfter := chatGPTRetryAfter(err); retryAfter > delay {
+			delay = retryAfter
+		}
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
@@ -123,6 +260,25 @@ func (p *ChatGPT) chatStream(
 		}
 	}
 	return nil, lastErr
+}
+
+func chatGPTRetryAfter(err error) time.Duration {
+	var apiErr *openai.Error
+	if !errors.As(err, &apiErr) || apiErr.Response == nil {
+		return 0
+	}
+	val := strings.TrimSpace(apiErr.Response.Header.Get("Retry-After"))
+	if val == "" {
+		return 0
+	}
+	secs, convErr := strconv.Atoi(val)
+	if convErr != nil || secs <= 0 {
+		return 0
+	}
+	if secs > 10 {
+		secs = 10
+	}
+	return time.Duration(secs) * time.Second
 }
 
 func isRetryableChatGPTStreamError(err error) bool {
@@ -142,7 +298,13 @@ func isRetryableChatGPTStreamError(err error) bool {
 			return false
 		}
 	}
-	for _, retryable := range []string{"429", "500", "502", "503", "504", "server_error", "server error", "rate limit", "too many requests", "temporarily unavailable", "overloaded", "connection reset", "broken pipe", "eof", "timeout", "tls handshake"} {
+	for _, retryable := range []string{
+		"429", "500", "502", "503", "504",
+		"server_error", "server error", "rate limit", "too many requests",
+		"temporarily unavailable", "overloaded", "connection reset", "broken pipe",
+		"eof", "unexpected end of json input", "received error while streaming",
+		"stream error", "terminou com status incomplete", "timeout", "tls handshake",
+	} {
 		if strings.Contains(msg, retryable) {
 			return true
 		}
@@ -213,6 +375,14 @@ func (p *ChatGPT) chatStreamOnce(
 					itemReady(completed.OutputIndex, nil)
 				}
 			}
+		case "error":
+			if event.Code == "server_error" || event.Code == "rate_limit_exceeded" {
+				return nil, fmt.Errorf("ChatGPT Responses error (%s): %s: %w", event.Code, event.Message, ErrProviderUnavailable)
+			}
+			if event.Message != "" {
+				return nil, fmt.Errorf("ChatGPT Responses stream error (%s): %s", event.Code, event.Message)
+			}
+			return nil, fmt.Errorf("ChatGPT Responses stream error (%s)", event.Code)
 		case "response.completed", "response.failed", "response.incomplete":
 			if event.Response.ID != "" {
 				copy := event.Response
@@ -253,9 +423,14 @@ func (p *ChatGPT) request(ctx context.Context, req ChatRequest) (*openai.Client,
 	if err != nil {
 		return nil, responses.ResponseNewParams{}, errors.Join(ErrProviderUnavailable, err)
 	}
+	baseURL := p.baseURL
+	if baseURL == "" {
+		baseURL = "https://api.openai.com/v1"
+	}
 	client := openai.NewClient(
 		option.WithAPIKey(token),
-		option.WithBaseURL("https://api.openai.com/v1"),
+		option.WithBaseURL(baseURL),
+		option.WithHTTPClient(p.streamingHTTPClient()),
 	)
 	input, instructions := translateChatGPTMessages(req.Messages)
 	params := responses.ResponseNewParams{
