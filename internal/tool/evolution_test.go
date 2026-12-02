@@ -73,3 +73,29 @@ func TestEvolutionToolReviewedApplyAndActivationRetry(t *testing.T) {
 		t.Fatalf("activation callback count = %d, want 2 for retry", activations)
 	}
 }
+
+func TestEvolutionToolBlocksDestructiveActionsWhenDisabled(t *testing.T) {
+	dir := t.TempDir()
+	store, err := evolution.Open(filepath.Join(dir, "state", "evolution.db"), filepath.Join(dir, ".polypod", "skills"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	registry := NewRegistry()
+	RegisterEvolutionToolWithOptions(registry, store, nil, EvolutionToolOptions{AllowDestructive: false})
+	ctx := types.ToolContext{Context: context.Background()}
+
+	if res, err := registry.Execute("skill_evolution", map[string]any{"action": "patterns"}, ctx); err != nil || res.IsError {
+		t.Fatalf("read-only patterns should still succeed: %+v %v", res, err)
+	}
+	if res, err := registry.Execute("skill_evolution", map[string]any{
+		"action": "review", "draft_id": "d1", "decision": "approve", "reviewer": "u1",
+	}, ctx); err != nil || !res.IsError {
+		t.Fatalf("review must fail when AllowDestructive=false: %+v %v", res, err)
+	}
+	if res, err := registry.Execute("skill_evolution", map[string]any{
+		"action": "apply", "draft_id": "d1", "confirm": true,
+	}, ctx); err != nil || !res.IsError {
+		t.Fatalf("apply must fail when AllowDestructive=false: %+v %v", res, err)
+	}
+}

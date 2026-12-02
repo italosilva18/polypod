@@ -90,6 +90,12 @@ func Respond(ctx context.Context, in Input, backend provider.Provider, out io.Wr
 // Run is the fixed `polypod e3` adapter. The connection remains in native Poly
 // encrypted storage. Neither access tokens nor refresh tokens enter its JSON.
 func Run(ctx context.Context, args []string, in io.Reader, out io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("Informe status, models, response ou maintain.")
+	}
+	if args[0] == "maintain" {
+		return Maintain(ctx, args[1:], out)
+	}
 	if len(args) != 1 {
 		return errors.New("Informe status, models ou response.")
 	}

@@ -47,6 +47,11 @@ type DreamConfig struct {
 	// StateFile persists the timestamp through which conversations were
 	// consolidated, preventing repeated model calls after restarts.
 	StateFile string
+
+	// SkipSessionPrefixes excludes ephemeral or scheduled sessions (e.g.
+	// "headless:rotina_") from Dream fact extraction while still advancing the
+	// journal cursor.
+	SkipSessionPrefixes []string
 }
 
 // ExtractedMemory is the structured output the AI callback returns for each
@@ -74,9 +79,13 @@ type dreamSourceMessage struct {
 	scope   string
 }
 
-// New CLI journal rows identify the active branch. Older rows and remote
-// channels use the conversation ID, which is already channel/user scoped.
+// New CLI journal rows identify the active branch. Headless rows with an
+// authenticated host-derived owner scope attribute verified facts to that
+// operator across conversations; other channels stay conversation-scoped.
 func dreamScopeForEntry(entry conversation.JournalEntry) string {
+	if entry.OwnerScope != "" {
+		return entry.OwnerScope
+	}
 	if entry.Channel == "cli" && entry.BranchID != "" && entry.BranchID != entry.SessionID {
 		return "cli-branch:" + entry.BranchID
 	}
@@ -531,7 +540,8 @@ func (d *DreamService) collectTranscript(ctx context.Context) (string, int, uint
 			if pendingThrough != 0 && e.Sequence > pendingThrough {
 				return sb.String(), count, sequence, provenance, evidence, nil
 			}
-			eligible := episodeChannelAllowed(e.Channel) && conversation.IsOriginalUserMessage(e.Message) &&
+			eligible := episodeChannelAllowed(e.Channel) && !sessionPrefixSkipped(e.SessionID, d.config.SkipSessionPrefixes) &&
+				conversation.IsOriginalUserMessage(e.Message) &&
 				strings.TrimSpace(e.Message.Content) != "" && !looksSensitive(e.Message.Content)
 			if eligible {
 				scope := dreamScopeForEntry(e)

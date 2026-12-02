@@ -14,6 +14,10 @@ import (
 // underlying stores use topic as a unique key, so a stable prefix is needed
 // to allow two chats to save the same user-facing topic independently.
 func scopedUserTopic(ctx context.Context, topic string) (string, string) {
+	if owner := ownerScope(ctx); owner != "" {
+		sum := sha256.Sum256([]byte(owner))
+		return fmt.Sprintf("remote_%x_%s", sum[:12], topic), owner
+	}
 	scope, ok := conversation.JournalScopeFromContext(ctx)
 	if !ok || scope.Channel == "cli" {
 		return topic, ""
@@ -37,6 +41,9 @@ func memoryScopeLabel(m Memory) string {
 	if m.SessionID == "" {
 		return "global"
 	}
+	if strings.HasPrefix(m.SessionID, "owner:") {
+		return "operador"
+	}
 	return "conversa"
 }
 
@@ -49,6 +56,9 @@ func scopedMemorySkillContext(ctx context.Context) context.Context {
 	scope, ok := conversation.JournalScopeFromContext(ctx)
 	if !ok {
 		return ctx
+	}
+	if scope.OwnerScope != "" {
+		ctx = WithOwnerScope(ctx, scope.OwnerScope)
 	}
 	if scope.Channel == "cli" {
 		ctx = WithLegacyEpisodeScope(ctx, scope.SessionID)

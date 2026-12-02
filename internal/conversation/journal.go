@@ -17,12 +17,13 @@ import (
 // JournalEntry is immutable evidence, independent of the bounded model context.
 // Sequence is a durable consolidation cursor; Message.ID identifies provenance.
 type JournalEntry struct {
-	Sequence  uint64  `json:"sequence"`
-	SessionID string  `json:"session_id"`
-	Channel   string  `json:"channel"`
-	BranchID  string  `json:"branch_id,omitempty"`
-	AgentName string  `json:"agent_name,omitempty"`
-	Message   Message `json:"message"`
+	Sequence   uint64  `json:"sequence"`
+	SessionID  string  `json:"session_id"`
+	Channel    string  `json:"channel"`
+	BranchID   string  `json:"branch_id,omitempty"`
+	AgentName  string  `json:"agent_name,omitempty"`
+	OwnerScope string  `json:"owner_scope,omitempty"`
+	Message    Message `json:"message"`
 }
 
 func (s *Store) journalPath() string {
@@ -197,7 +198,7 @@ func (s *Store) journalSlice(ctx context.Context, sess *Session, msgs []Message)
 		}
 		seq := s.journalLast + 1
 		e := JournalEntry{Sequence: seq, SessionID: sess.ID, Channel: sess.Channel,
-			BranchID: scope.BranchID, AgentName: scope.AgentName, Message: msg}
+			BranchID: scope.BranchID, AgentName: scope.AgentName, OwnerScope: scope.OwnerScope, Message: msg}
 		raw, err := json.Marshal(e)
 		if err != nil {
 			return err
@@ -249,7 +250,7 @@ func (s *Store) appendSQLiteJournalMessage(ctx context.Context, sess *Session, s
 		}
 		seq := uint64(last) + 1
 		e := JournalEntry{Sequence: seq, SessionID: sess.ID, Channel: sess.Channel,
-			BranchID: scope.BranchID, AgentName: scope.AgentName, Message: msg}
+			BranchID: scope.BranchID, AgentName: scope.AgentName, OwnerScope: scope.OwnerScope, Message: msg}
 		raw, err := json.Marshal(e)
 		if err != nil {
 			return err

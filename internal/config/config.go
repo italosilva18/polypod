@@ -28,6 +28,55 @@ type Config struct {
 	Templates   TemplatesConfig    `yaml:"templates"`
 	Hooks       []HookConfig       `yaml:"hooks"`
 	Permissions *PermissionsConfig `yaml:"permissions,omitempty"`
+	AutoMemory  AutoMemoryConfig   `yaml:"automemory,omitempty"`
+	Evolution   EvolutionConfig    `yaml:"evolution,omitempty"`
+}
+
+// AutoMemoryConfig controls background episode/dream consolidation and session exclusions.
+type AutoMemoryConfig struct {
+	EpisodeEnabled      *bool    `yaml:"episode_enabled,omitempty"`
+	DreamEnabled        *bool    `yaml:"dream_enabled,omitempty"`
+	SkipSessionPrefixes []string `yaml:"skip_session_prefixes,omitempty"`
+	DreamMaxBatches     int      `yaml:"dream_max_batches,omitempty"`
+}
+
+// IsEpisodeEnabled returns true unless explicitly disabled in config.
+func (c AutoMemoryConfig) IsEpisodeEnabled() bool {
+	if c.EpisodeEnabled == nil {
+		return true
+	}
+	return *c.EpisodeEnabled
+}
+
+// IsDreamEnabled returns true unless explicitly disabled in config.
+func (c AutoMemoryConfig) IsDreamEnabled() bool {
+	if c.DreamEnabled == nil {
+		return true
+	}
+	return *c.DreamEnabled
+}
+
+// EffectiveSkipSessionPrefixes returns configured prefixes or the safe default
+// excluding isolated scheduled routine sessions.
+func (c AutoMemoryConfig) EffectiveSkipSessionPrefixes() []string {
+	if len(c.SkipSessionPrefixes) > 0 {
+		return c.SkipSessionPrefixes
+	}
+	return []string{"headless:rotina_"}
+}
+
+// EvolutionConfig gates skill evolution exposure and destructive apply behavior.
+type EvolutionConfig struct {
+	Enabled              *bool `yaml:"enabled,omitempty"`
+	AllowApplyUnderBypass bool  `yaml:"allow_apply_under_bypass,omitempty"`
+}
+
+// IsEnabled returns true unless explicitly disabled in config.
+func (c EvolutionConfig) IsEnabled() bool {
+	if c.Enabled == nil {
+		return true
+	}
+	return *c.Enabled
 }
 
 type HookConfig struct {

@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strings"
+	"time"
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
@@ -20,7 +22,9 @@ type TokenSource func(context.Context) (string, error)
 // ChatGPT uses the official Responses API with a Sign in with ChatGPT token.
 // It is only a model backend: all tool execution remains inside Polypod.
 type ChatGPT struct {
-	tokenSource TokenSource
+	tokenSource  TokenSource
+	streamOnceFn func(context.Context, ChatRequest, StreamCallback, func(int64, *ToolCall)) (*ChatResponse, error)
+	retryBackoff time.Duration
 }
 
 func NewChatGPT(tokenSource TokenSource) *ChatGPT { return &ChatGPT{tokenSource: tokenSource} }
@@ -59,28 +63,91 @@ func (p *ChatGPT) chatStream(
 	callback StreamCallback,
 	itemReady func(index int64, call *ToolCall),
 ) (*ChatResponse, error) {
-	emitted := false
-	wrappedCallback := callback
-	if callback != nil {
-		wrappedCallback = func(d StreamDelta) {
-			if d.Content != "" || len(d.ToolCalls) > 0 || d.Done {
-				emitted = true
+	streamFn := p.streamOnceFn
+	if streamFn == nil {
+		streamFn = p.chatStreamOnce
+	}
+	baseDelay := p.retryBackoff
+	if baseDelay <= 0 {
+		baseDelay = 400 * time.Millisecond
+	}
+	const maxAttempts = 3
+	rotatedAccount := false
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		emitted := false
+		wrappedCallback := callback
+		if callback != nil {
+			wrappedCallback = func(d StreamDelta) {
+				if d.Content != "" || len(d.ToolCalls) > 0 || d.Done {
+					emitted = true
+				}
+				callback(d)
 			}
-			callback(d)
 		}
-	}
-	resp, err := p.chatStreamOnce(ctx, req, wrappedCallback, func(idx int64, call *ToolCall) {
-		emitted = true
+		var wrappedItemReady func(int64, *ToolCall)
 		if itemReady != nil {
-			itemReady(idx, call)
+			wrappedItemReady = func(idx int64, call *ToolCall) {
+				// Only mark emitted when a real function call is dispatched;
+				// non-function placeholders (call == nil) have no side effects.
+				if call != nil {
+					emitted = true
+				}
+				itemReady(idx, call)
+			}
 		}
-	})
-	if err != nil && !emitted && p.tokenSource != nil && IsRateLimitError(err) {
-		if _, rotated := tryRotateAccount("chatgpt"); rotated {
-			return p.chatStreamOnce(ctx, req, callback, itemReady)
+		resp, err := streamFn(ctx, req, wrappedCallback, wrappedItemReady)
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+		if emitted || ctx.Err() != nil {
+			return nil, err
+		}
+		if !rotatedAccount && p.tokenSource != nil && IsRateLimitError(err) {
+			if _, rotated := tryRotateAccount("chatgpt"); rotated {
+				rotatedAccount = true
+				continue
+			}
+		}
+		if !isRetryableChatGPTStreamError(err) || attempt+1 >= maxAttempts {
+			return nil, err
+		}
+		delay := baseDelay << attempt
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
 		}
 	}
-	return resp, err
+	return nil, lastErr
+}
+
+func isRetryableChatGPTStreamError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, ErrProviderUnavailable) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) || IsRateLimitError(err) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, nonRetry := range []string{"400", "401", "403", "404", "invalid_request", "invalid request", "unauthorized", "forbidden", "content_policy", "safety"} {
+		if strings.Contains(msg, nonRetry) {
+			return false
+		}
+	}
+	for _, retryable := range []string{"429", "500", "502", "503", "504", "server_error", "server error", "rate limit", "too many requests", "temporarily unavailable", "overloaded", "connection reset", "broken pipe", "eof", "timeout", "tls handshake"} {
+		if strings.Contains(msg, retryable) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *ChatGPT) chatStreamOnce(

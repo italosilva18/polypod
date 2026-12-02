@@ -23,13 +23,14 @@ import (
 // EpisodeConfig configures deterministic conversation-history consolidation.
 // It runs independently of DreamService's fact extraction and has its own cursor.
 type EpisodeConfig struct {
-	Logger       *slog.Logger
-	SessionStore *conversation.Store
-	Memory       memory.Store
-	StateFile    string
-	Interval     time.Duration
-	MaxMessages  int
-	MaxBatches   int
+	Logger              *slog.Logger
+	SessionStore        *conversation.Store
+	Memory              memory.Store
+	StateFile           string
+	Interval            time.Duration
+	MaxMessages         int
+	MaxBatches          int
+	SkipSessionPrefixes []string
 }
 
 // EpisodeStats reports durable batches and low-confidence history entries.
@@ -184,10 +185,10 @@ func (e *EpisodeService) runNowOwned(ctx context.Context) error {
 		}
 		saved := 0
 		for _, entry := range entries {
-			if !episodeChannelAllowed(entry.Channel) || entry.SessionID == "" {
+			if !episodeChannelAllowed(entry.Channel) || entry.SessionID == "" || sessionPrefixSkipped(entry.SessionID, e.config.SkipSessionPrefixes) {
 				continue
 			}
-			scope := dreamScopeForEntry(entry)
+			scope := episodeScopeForEntry(entry)
 			if scope == "" {
 				continue
 			}
@@ -237,7 +238,7 @@ func (e *EpisodeService) runNowOwned(ctx context.Context) error {
 }
 
 func episodeMemory(entry conversation.JournalEntry, req episodeRequest) memory.Memory {
-	scope := dreamScopeForEntry(entry)
+	scope := episodeScopeForEntry(entry)
 	identity := scope + ":" + req.MessageID + ":" + entry.Message.ID
 	sum := sha256.Sum256([]byte(identity))
 	return memory.Memory{
@@ -249,6 +250,22 @@ func episodeMemory(entry conversation.JournalEntry, req episodeRequest) memory.M
 		Source:     "dream_episode",
 		Confidence: 0.2,
 	}
+}
+
+func episodeScopeForEntry(entry conversation.JournalEntry) string {
+	if entry.Channel == "cli" && entry.BranchID != "" && entry.BranchID != entry.SessionID {
+		return "cli-branch:" + entry.BranchID
+	}
+	return entry.SessionID
+}
+
+func sessionPrefixSkipped(sessionID string, prefixes []string) bool {
+	for _, prefix := range prefixes {
+		if prefix != "" && strings.HasPrefix(sessionID, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func episodeChannelAllowed(channel string) bool {

@@ -5,10 +5,35 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/costa/polypod/internal/adapter"
 	"github.com/costa/polypod/internal/taskqueue"
 )
+
+func headlessMemoryOwner(channel, userID string) string {
+	if channel != "headless" || strings.HasPrefix(userID, "rotina_") {
+		return ""
+	}
+	owner := strings.TrimSpace(os.Getenv("POLYPOD_MEMORY_OWNER"))
+	if !strings.HasPrefix(owner, "owner:") || len(owner) < 14 || len(owner) > 128 {
+		return ""
+	}
+	return owner
+}
+
+func isSkippedHeadlessRoutine(headlessPrompt string, prefixes []string) bool {
+	if headlessPrompt == "" {
+		return false
+	}
+	sessionID := "headless:" + strings.TrimSpace(os.Getenv("POLYPOD_HEADLESS_SESSION"))
+	for _, p := range prefixes {
+		if p != "" && strings.HasPrefix(sessionID, p) {
+			return true
+		}
+	}
+	return false
+}
 
 // The E3 gateway owns durable jobs and credentials per execution. Its ephemeral
 // CLI must not open, recover or run a second queue from the shared data volume.

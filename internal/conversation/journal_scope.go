@@ -11,13 +11,27 @@ var ErrJournalScopeMismatch = errors.New("journal scope does not match the conve
 // turns may be recalled by a model tool. Callers derive it from trusted request
 // metadata, never from tool arguments.
 type JournalScope struct {
-	SessionID string
-	Channel   string
-	BranchID  string
-	AgentName string
+	SessionID  string
+	Channel    string
+	BranchID   string
+	AgentName  string
+	OwnerScope string
 }
 
 type journalScopeKey struct{}
+
+// WithJournalOwnerScope attaches a host-derived operator memory scope (e.g.
+// "owner:<sha256>") onto an existing JournalScope so Dream consolidation can
+// attribute quote-verified facts to the authenticated operator without mixing
+// different operators or routines.
+func WithJournalOwnerScope(ctx context.Context, ownerScope string) context.Context {
+	scope, ok := JournalScopeFromContext(ctx)
+	if !ok || ownerScope == "" {
+		return ctx
+	}
+	scope.OwnerScope = ownerScope
+	return context.WithValue(ctx, journalScopeKey{}, scope)
+}
 
 // WithJournalScope binds journal writes and recall to one request. CLI branches
 // use their persisted branch ID; other channels use the conversation ID.

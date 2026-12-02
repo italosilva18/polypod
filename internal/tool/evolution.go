@@ -11,11 +11,23 @@ import (
 	"github.com/costa/polypod/internal/types"
 )
 
+// EvolutionToolOptions controls safety gates for skill_evolution.
+type EvolutionToolOptions struct {
+	AllowDestructive bool
+}
+
 // RegisterEvolutionTool exposes the reviewed learning cycle. onApply can add
 // the skill to the active agent immediately; the filesystem watcher separately
 // loads the new SKILL.md into the skill/tool registries within its poll window.
 // A repeated apply calls onApply again, making runtime activation retryable.
 func RegisterEvolutionTool(reg *Registry, store *evolution.Store, onApply func(name string) error) {
+	RegisterEvolutionToolWithOptions(reg, store, onApply, EvolutionToolOptions{AllowDestructive: true})
+}
+
+// RegisterEvolutionToolWithOptions exposes skill_evolution with explicit control
+// over destructive actions (review/apply), preventing silent self-modification
+// under bypassPermissions unless deliberately enabled.
+func RegisterEvolutionToolWithOptions(reg *Registry, store *evolution.Store, onApply func(name string) error, opts EvolutionToolOptions) {
 	reg.RegisterDef(types.ToolDef{
 		NameFn: func() string { return "skill_evolution" },
 		DescriptionFn: func() string {
@@ -97,10 +109,16 @@ func RegisterEvolutionTool(reg *Registry, store *evolution.Store, onApply func(n
 				limit, _ := integerArg(args, "limit", 50, 200)
 				value, err = store.ListDrafts(ctx, limit)
 			case "review":
+				if !opts.AllowDestructive {
+					return types.ToolResult{Content: "Evolução: ação review requer aprovação humana explícita fora de bypassPermissions.", IsError: true}, nil
+				}
 				body, _ := args["revised_body"].(string)
 				value, err = store.Review(ctx, args["draft_id"].(string), args["decision"].(string),
 					args["reviewer"].(string), body)
 			case "apply":
+				if !opts.AllowDestructive {
+					return types.ToolResult{Content: "Evolução: ação apply requer aprovação humana explícita fora de bypassPermissions.", IsError: true}, nil
+				}
 				var draft evolution.Draft
 				draft, err = store.Apply(ctx, args["draft_id"].(string))
 				if err == nil && onApply != nil {

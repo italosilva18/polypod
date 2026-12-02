@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -808,6 +809,9 @@ func makeHandlerWithChecks(convMgr *conversation.Manager, aiSvc *ai.Service, mem
 		projectDir := aiSvc.WorkingDir(msg.Channel, msg.UserID, scope, ".")
 		ctx = projectchecks.WithConfigSnapshot(ctx, projectDir)
 		ctx = conversation.WithJournalScope(ctx, msg.Channel, msg.UserID, scope, aiSvc.ActiveAgent())
+		if ownerScope := headlessMemoryOwner(msg.Channel, msg.UserID); ownerScope != "" {
+			ctx = conversation.WithJournalOwnerScope(ctx, ownerScope)
+		}
 		if msg.Channel == "cli" {
 			if err := ensureCLINextTurnResolved(turns, scope, sess); err != nil {
 				finishReceipt("", "", err.Error())
@@ -1142,6 +1146,9 @@ func makeStreamHandlerWithEvents(convMgr *conversation.Manager, aiSvc *ai.Servic
 		projectDir := aiSvc.WorkingDir(msg.Channel, msg.UserID, scope, ".")
 		ctx = projectchecks.WithConfigSnapshot(ctx, projectDir)
 		ctx = conversation.WithJournalScope(ctx, msg.Channel, msg.UserID, scope, aiSvc.ActiveAgent())
+		if ownerScope := headlessMemoryOwner(msg.Channel, msg.UserID); ownerScope != "" {
+			ctx = conversation.WithJournalOwnerScope(ctx, ownerScope)
+		}
 		resumeTurnID := ""
 		if msg.Metadata != nil {
 			resumeTurnID = msg.Metadata["polypod_resume_turn_id"]
@@ -1833,7 +1840,9 @@ func run(ctx context.Context, cfg *config.Config, configPath string, sqliteDB *d
 		return fmt.Errorf("loading agent definitions: %w", err)
 	}
 	for _, coreTool := range []string{"run_project_checks", "code_context_search", "code_semantic_search"} {
-		agents.AddSkill("default", coreTool)
+		if _, ok := sys.ToolRegistry.Get(coreTool); ok {
+			agents.AddSkill("default", coreTool)
+		}
 	}
 	// Resolve the checked-in catalog from the config location so a CLI started
 	// in another project still finds the PolyClaw reference skills. Installs
@@ -1878,39 +1887,42 @@ func run(ctx context.Context, cfg *config.Config, configPath string, sqliteDB *d
 			agents.AddSkill("default", name)
 		}
 	}
-	tool.RegisterEvolutionTool(sys.ToolRegistry, evolutionStore, func(name string) error {
-		path := filepath.Join(".polypod", "skills", name, "SKILL.md")
-		content, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		trusted, err := evolutionStore.ValidateAppliedSkillFile(ctx, path, name, content)
-		if err != nil {
-			return err
-		}
-		if !trusted {
-			return fmt.Errorf("skill %q não consta como aplicada", name)
-		}
-		parsed, err := skill.ParseSkillFile(path, content)
-		if err != nil {
-			return err
-		}
-		if err := parsed.Frontmatter.Validate(); err != nil {
-			return err
-		}
-		if parsed.Frontmatter.Name != name {
-			return fmt.Errorf("skill aplicada tem nome divergente: %s", name)
-		}
-		body := parsed.Body
-		if err := skills.RegisterTrusted(&skill.Skill{Name: name, Description: parsed.Frontmatter.Description,
-			Origin:     skill.FileSkillOrigin(path),
-			Parameters: jsonschema.Definition{Type: jsonschema.Object},
-			Execute:    func(map[string]string) (string, error) { return body, nil }}); err != nil {
-			return err
-		}
-		agents.AddSkill("default", name)
-		return nil
-	})
+	if cfg.Evolution.IsEnabled() {
+		allowEvolutionDestructive := cfg.Permissions == nil || cfg.Permissions.Mode != "bypassPermissions" || cfg.Evolution.AllowApplyUnderBypass
+		tool.RegisterEvolutionToolWithOptions(sys.ToolRegistry, evolutionStore, func(name string) error {
+			path := filepath.Join(".polypod", "skills", name, "SKILL.md")
+			content, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			trusted, err := evolutionStore.ValidateAppliedSkillFile(ctx, path, name, content)
+			if err != nil {
+				return err
+			}
+			if !trusted {
+				return fmt.Errorf("skill %q não consta como aplicada", name)
+			}
+			parsed, err := skill.ParseSkillFile(path, content)
+			if err != nil {
+				return err
+			}
+			if err := parsed.Frontmatter.Validate(); err != nil {
+				return err
+			}
+			if parsed.Frontmatter.Name != name {
+				return fmt.Errorf("skill aplicada tem nome divergente: %s", name)
+			}
+			body := parsed.Body
+			if err := skills.RegisterTrusted(&skill.Skill{Name: name, Description: parsed.Frontmatter.Description,
+				Origin:     skill.FileSkillOrigin(path),
+				Parameters: jsonschema.Definition{Type: jsonschema.Object},
+				Execute:    func(map[string]string) (string, error) { return body, nil }}); err != nil {
+				return err
+			}
+			agents.AddSkill("default", name)
+			return nil
+		}, tool.EvolutionToolOptions{AllowDestructive: allowEvolutionDestructive})
+	}
 
 	// Filesystem skill loader — scans ~/.claude/skills, ./claude/skills and
 	// ./.polypod/skills for SKILL.md files and registers each as a simple
@@ -3051,14 +3063,21 @@ func run(ctx context.Context, cfg *config.Config, configPath string, sqliteDB *d
 
 	// Automatic long-term memory consolidation uses a tool-free model call
 	// and a durable watermark so restarts do not duplicate processed batches.
+	skipPrefixes := cfg.AutoMemory.EffectiveSkipSessionPrefixes()
+	dreamMaxBatches := cfg.AutoMemory.DreamMaxBatches
+	if dreamMaxBatches <= 0 {
+		dreamMaxBatches = 4
+	}
 	dreamSvc := automemory.NewDreamService(automemory.DreamConfig{
-		Logger:        logger,
-		Memory:        memStore,
-		SessionStore:  store,
-		StateFile:     filepath.Join(cfg.Data.Dir, "dream-state.json"),
-		IdleThreshold: 5 * time.Minute,
-		Interval:      30 * time.Minute,
-		MaxMessages:   50,
+		Logger:              logger,
+		Memory:              memStore,
+		SessionStore:        store,
+		StateFile:           filepath.Join(cfg.Data.Dir, "dream-state.json"),
+		IdleThreshold:       5 * time.Minute,
+		Interval:            30 * time.Minute,
+		MaxMessages:         50,
+		MaxBatches:          dreamMaxBatches,
+		SkipSessionPrefixes: skipPrefixes,
 		ExtractFn: func(extractCtx context.Context, transcript string) ([]automemory.ExtractedMemory, error) {
 			resp, err := aiClient.Complete(extractCtx, []ai.ChatMessage{
 				{Role: "system", Content: automemory.DreamExtractionInstructions},
@@ -3071,21 +3090,53 @@ func run(ctx context.Context, cfg *config.Config, configPath string, sqliteDB *d
 		},
 	})
 	aiSvc.SetActivityCallback(dreamSvc.MarkActivity)
-	dreamSvc.Start(ctx)
-	defer dreamSvc.Stop()
 	// Preserve a compact, low-confidence history of completed user turns even
 	// when the fact extractor finds no durable preference or fact. This journal
 	// does not assert that an external action succeeded.
 	episodeSvc := automemory.NewEpisodeService(automemory.EpisodeConfig{
-		Logger:       logger,
-		Memory:       memStore,
-		SessionStore: store,
-		StateFile:    filepath.Join(cfg.Data.Dir, "episode-state.json"),
-		Interval:     time.Minute,
-		MaxMessages:  50,
+		Logger:              logger,
+		Memory:              memStore,
+		SessionStore:        store,
+		StateFile:           filepath.Join(cfg.Data.Dir, "episode-state.json"),
+		Interval:            time.Minute,
+		MaxMessages:         50,
+		SkipSessionPrefixes: skipPrefixes,
 	})
-	episodeSvc.Start(ctx)
-	defer episodeSvc.Stop()
+	// Out-of-band memory consolidation mode for headless gateway hosts (e.g.
+	// POLYPOD_CONSOLIDATE_MEMORY=1 polypod /data/config.yaml). Runs episode +
+	// dream consolidation synchronously during idle windows and prints stats.
+	if os.Getenv("POLYPOD_CONSOLIDATE_MEMORY") == "1" {
+		summary := map[string]any{}
+		if cfg.AutoMemory.IsEpisodeEnabled() {
+			if err := episodeSvc.RunNow(ctx); err != nil {
+				logger.Warn("out-of-band episode consolidation failed", "error", err)
+			}
+			summary["episodes"] = episodeSvc.Stats()
+		}
+		if cfg.AutoMemory.IsDreamEnabled() {
+			for i := 0; i < dreamMaxBatches; i++ {
+				before := dreamSvc.Stats().MessagesProcessed
+				if err := dreamSvc.RunNow(ctx); err != nil {
+					logger.Warn("out-of-band dream consolidation failed", "error", err)
+					break
+				}
+				after := dreamSvc.Stats().MessagesProcessed
+				if after == before {
+					break
+				}
+			}
+			summary["dream"] = dreamSvc.Stats()
+		}
+		return json.NewEncoder(os.Stdout).Encode(summary)
+	}
+	if cfg.AutoMemory.IsDreamEnabled() && headlessPrompt == "" {
+		dreamSvc.Start(ctx)
+		defer dreamSvc.Stop()
+	}
+	if cfg.AutoMemory.IsEpisodeEnabled() && !isSkippedHeadlessRoutine(headlessPrompt, skipPrefixes) {
+		episodeSvc.Start(ctx)
+		defer episodeSvc.Stop()
+	}
 
 	// The operational heartbeat is itself a full agent routine. Its persisted
 	// schedule survives restarts and uses NO_REPLY when there is nothing useful

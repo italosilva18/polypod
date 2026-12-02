@@ -6,6 +6,7 @@ import (
 )
 
 type sessionScopeKey struct{}
+type ownerScopeKey struct{}
 type legacyEpisodeScopeKey struct{}
 type globalMemoryAccessKey struct{}
 type ownerLinkedMemoryKey struct{}
@@ -58,6 +59,29 @@ func WithSessionScope(ctx context.Context, sessionID string) context.Context {
 	return context.WithValue(ctx, sessionScopeKey{}, sessionID)
 }
 
+// WithOwnerScope binds a trusted authenticated operator identity (e.g.
+// "owner:<sha256>") derived by the host so explicit user memories and
+// quote-verified dream facts can be shared across that operator's own
+// conversations without exposing them to any other operator or routine.
+func WithOwnerScope(ctx context.Context, ownerID string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ownerID = strings.TrimSpace(ownerID)
+	if !strings.HasPrefix(ownerID, "owner:") || len(ownerID) < 14 || len(ownerID) > 128 {
+		return ctx
+	}
+	return context.WithValue(ctx, ownerScopeKey{}, ownerID)
+}
+
+func ownerScope(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	ownerID, _ := ctx.Value(ownerScopeKey{}).(string)
+	return ownerID
+}
+
 // WithLegacyEpisodeScope preserves previously saved CLI episodes under the
 // channel/user ID while new memories use the active CLI branch ID. It does not
 // grant access to scoped facts from another branch.
@@ -92,6 +116,9 @@ func memoryVisibilityKey(ctx context.Context) string {
 	}
 	if legacy, ok := ctx.Value(legacyEpisodeScopeKey{}).(string); ok {
 		key += "\x00legacy:" + legacy
+	}
+	if owner := ownerScope(ctx); owner != "" {
+		key += "\x00owner:" + owner
 	}
 	return key
 }
@@ -137,6 +164,11 @@ func memoryVisible(ctx context.Context, m Memory) bool {
 	scope := sessionScope(ctx)
 	if scope != "" && m.SessionID == scope {
 		return true
+	}
+	if owner := ownerScope(ctx); owner != "" && m.SessionID == owner {
+		if m.Source == "user" || (m.Source == "dream" && hasTag(m, "evidence:quote_verified")) {
+			return true
+		}
 	}
 	if m.Source == "dream_episode" && ctx != nil {
 		legacy, _ := ctx.Value(legacyEpisodeScopeKey{}).(string)

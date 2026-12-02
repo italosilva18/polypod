@@ -1,9 +1,13 @@
 package provider
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestTranslateChatGPTMessagesUsesInstructionsAndFunctionOutputs(t *testing.T) {
@@ -91,5 +95,65 @@ func TestChatGPTImageWirePayload(t *testing.T) {
 	}
 	if !strings.Contains(string(data), `"type":"input_image"`) || !strings.Contains(string(data), "data:image/png;base64,cG5n") || !strings.Contains(string(data), "screen") {
 		t.Fatalf("image not serialized: %s", data)
+	}
+}
+
+func TestChatGPTRetriesTransientStreamEOFBeforeEmission(t *testing.T) {
+	attempts := 0
+	p := &ChatGPT{
+		retryBackoff: time.Millisecond,
+		streamOnceFn: func(ctx context.Context, req ChatRequest, cb StreamCallback, itemReady func(int64, *ToolCall)) (*ChatResponse, error) {
+			attempts++
+			if itemReady != nil {
+				// Non-function placeholder must not block transient retry.
+				itemReady(0, nil)
+			}
+			if attempts < 3 {
+				return nil, io.ErrUnexpectedEOF
+			}
+			return &ChatResponse{Content: "ok"}, nil
+		},
+	}
+	resp, err := p.ChatStreamWithCompletedCalls(context.Background(), ChatRequest{Model: "gpt-6.1-sol"}, func(StreamDelta) {}, func(int64, *ToolCall) {})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if resp.Content != "ok" || attempts != 3 {
+		t.Fatalf("resp=%+v attempts=%d", resp, attempts)
+	}
+}
+
+func TestChatGPTDoesNotRetryAfterToolOrTextEmissionOrClientError(t *testing.T) {
+	attempts := 0
+	p := &ChatGPT{
+		retryBackoff: time.Millisecond,
+		streamOnceFn: func(ctx context.Context, req ChatRequest, cb StreamCallback, itemReady func(int64, *ToolCall)) (*ChatResponse, error) {
+			attempts++
+			if itemReady != nil {
+				itemReady(0, &ToolCall{ID: "call_1", Name: "bash", Arguments: "{}"})
+			}
+			return nil, io.ErrUnexpectedEOF
+		},
+	}
+	if _, err := p.ChatStreamWithCompletedCalls(context.Background(), ChatRequest{Model: "gpt-6.1-sol"}, func(StreamDelta) {}, func(int64, *ToolCall) {}); err == nil {
+		t.Fatal("expected error after tool emission")
+	}
+	if attempts != 1 {
+		t.Fatalf("retried after tool dispatch: attempts=%d", attempts)
+	}
+
+	attempts = 0
+	p2 := &ChatGPT{
+		retryBackoff: time.Millisecond,
+		streamOnceFn: func(ctx context.Context, req ChatRequest, cb StreamCallback, itemReady func(int64, *ToolCall)) (*ChatResponse, error) {
+			attempts++
+			return nil, errors.New("400 invalid_request")
+		},
+	}
+	if _, err := p2.ChatStream(context.Background(), ChatRequest{Model: "gpt-6.1-sol"}, nil); err == nil {
+		t.Fatal("expected 400 error")
+	}
+	if attempts != 1 {
+		t.Fatalf("retried on 400 client error: attempts=%d", attempts)
 	}
 }
