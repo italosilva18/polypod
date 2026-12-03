@@ -35,6 +35,13 @@ func isSkippedHeadlessRoutine(headlessPrompt string, prefixes []string) bool {
 	return false
 }
 
+// Out-of-band memory consolidation (episode + dream) is strictly tool-free and
+// runs without request-scoped API credentials; skip MCP auto-start to avoid
+// spurious dial failures and skill warnings every maintenance window.
+func shouldSkipMCPAutoStart(consolidateEnv string) bool {
+	return strings.TrimSpace(consolidateEnv) == "1"
+}
+
 // The E3 gateway owns durable jobs and credentials per execution. Its ephemeral
 // CLI must not open, recover or run a second queue from the shared data volume.
 func openTaskQueueForRuntime(dataDir string) (*taskqueue.Queue, error) {

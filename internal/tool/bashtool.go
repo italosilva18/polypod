@@ -178,9 +178,15 @@ func RegisterBashTool(reg *Registry, workingDir string) {
 			// --- Pre-execution security analysis ---
 			secIssues := preflightSecurityCheck(cmd)
 			if len(secIssues) > 0 {
-				logger.Warn("security issues detected",
-					"issues", len(secIssues),
-				)
+				if preflightSecurityHasHighSeverity(secIssues) {
+					logger.Warn("security issues detected",
+						"issues", len(secIssues),
+					)
+				} else {
+					logger.Debug("security preflight notices",
+						"issues", len(secIssues),
+					)
+				}
 			}
 			if requiresInteractivePTY(cmd) {
 				if sbx := globalBashState.sandbox; sbx == nil || sbx.Policy() == sandbox.SandboxNone {
@@ -379,6 +385,19 @@ func preflightSecurityCheck(command string) []string {
 	}
 
 	return warnings
+}
+
+// preflightSecurityHasHighSeverity returns true only when preflight notices
+// include high/critical danger or destructive patterns, preventing routine
+// shell metacharacters (pipes, heredocs) from flooding WARN logs.
+func preflightSecurityHasHighSeverity(warnings []string) bool {
+	for _, w := range warnings {
+		lower := strings.ToLower(w)
+		if strings.HasPrefix(lower, "[critical]") || strings.HasPrefix(lower, "[high]") {
+			return true
+		}
+	}
+	return false
 }
 
 // sanitizeEnvironment returns a map of env var overrides that blank out

@@ -138,3 +138,12 @@ func TestHandlersStopBeforeInferenceWhenUserTurnCannotPersist(t *testing.T) {
 		})
 	}
 }
+
+func TestShouldSkipMCPAutoStartForMemoryConsolidation(t *testing.T) {
+	if !shouldSkipMCPAutoStart("1") || !shouldSkipMCPAutoStart(" 1 ") {
+		t.Fatal("expected POLYPOD_CONSOLIDATE_MEMORY=1 to skip MCP auto-start")
+	}
+	if shouldSkipMCPAutoStart("") || shouldSkipMCPAutoStart("0") || shouldSkipMCPAutoStart("false") {
+		t.Fatal("normal runtime must keep MCP auto-start enabled")
+	}
+}

@@ -2173,16 +2173,19 @@ func run(ctx context.Context, cfg *config.Config, configPath string, sqliteDB *d
 		})
 	})
 	tool.GetMCPResourceStore().SetBackend(mcpMgr)
-	for _, mcpCfg := range cfg.MCP {
-		if !mcpCfg.AutoStart {
-			continue
-		}
-		if err := mcpMgr.Connect(ctx, mcp.ServerConfig{
-			Name: mcpCfg.Name, Transport: mcpCfg.Transport,
-			Command: mcpCfg.Command, Args: mcpCfg.Args,
-			URL: mcpCfg.URL, Env: mcpCfg.Env, Headers: mcpCfg.Headers,
-		}); err != nil {
-			logger.Warn("mcp server failed", "name", mcpCfg.Name, "error", err)
+	consolidateMemoryOnly := shouldSkipMCPAutoStart(os.Getenv("POLYPOD_CONSOLIDATE_MEMORY"))
+	if !consolidateMemoryOnly {
+		for _, mcpCfg := range cfg.MCP {
+			if !mcpCfg.AutoStart {
+				continue
+			}
+			if err := mcpMgr.Connect(ctx, mcp.ServerConfig{
+				Name: mcpCfg.Name, Transport: mcpCfg.Transport,
+				Command: mcpCfg.Command, Args: mcpCfg.Args,
+				URL: mcpCfg.URL, Env: mcpCfg.Env, Headers: mcpCfg.Headers,
+			}); err != nil {
+				logger.Warn("mcp server failed", "name", mcpCfg.Name, "error", err)
+			}
 		}
 	}
 	mcpToolCount := mcpMgr.RegisterTools(skills)
@@ -2765,12 +2768,14 @@ func run(ctx context.Context, cfg *config.Config, configPath string, sqliteDB *d
 			}
 		}
 	}
-	for _, name := range agents.Get("default").Skills {
-		if _, direct := sys.ToolRegistry.Get(name); direct {
-			continue
-		}
-		if _, bridged := sys.ToolRegistry.Get("skill_" + name); !bridged {
-			logger.Warn("agent skill unavailable in tool registry", "skill", name)
+	if !consolidateMemoryOnly {
+		for _, name := range agents.Get("default").Skills {
+			if _, direct := sys.ToolRegistry.Get(name); direct {
+				continue
+			}
+			if _, bridged := sys.ToolRegistry.Get("skill_" + name); !bridged {
+				logger.Warn("agent skill unavailable in tool registry", "skill", name)
+			}
 		}
 	}
 	if remoteRelay != nil || whatsappQuestions != nil || os.Getenv("POLYPOD_REMOTE_SESSION_HOST") == "1" {
