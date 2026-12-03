@@ -270,3 +270,103 @@ func TestChatGPTRetriesUnexpectedEndOfJSONInputBeforeEmission(t *testing.T) {
 		t.Fatalf("resp=%+v attempts=%d", resp, attempts)
 	}
 }
+
+func TestChatGPTStreamSurvivesEmptyContentTypeWithKeepAlivesAndNonJSONPing(t *testing.T) {
+	// Matches live api.openai.com/v1/responses behavior for gpt-6.1-sol OAuth
+	// where HTTP 200 SSE responses omit the Content-Type header entirely ("").
+	ssePayload := "\xef\xbb\xbf" +
+		": keep-alive\n\n" +
+		"\n\n" +
+		"event: ping\ndata: keep-alive\n\n" +
+		"event: response.output_text.delta\n" +
+		"data: {\"type\":\"response.output_text.delta\",\"delta\":\"Ok \"}\n\n" +
+		": keep-alive\n\n" +
+		"event: response.completed\n" +
+		"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ct_empty\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Ok sem CT\"}]}],\"usage\":{\"input_tokens\":8,\"output_tokens\":4,\"total_tokens\":12}}}\n\n"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Explicitly prevent Go net/http from sniffing/setting Content-Type.
+		w.Header()["Content-Type"] = nil
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, ssePayload)
+	}))
+	defer srv.Close()
+
+	p := &ChatGPT{
+		tokenSource: func(context.Context) (string, error) { return "test-token", nil },
+		baseURL:     srv.URL,
+		httpClient:  srv.Client(),
+	}
+
+	resp, err := p.ChatStream(context.Background(), ChatRequest{
+		Model:    "gpt-6.1-sol",
+		Messages: []Message{{Role: "user", Content: "ping"}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("ChatStream failed with empty Content-Type: %v", err)
+	}
+	if resp.Content != "Ok sem CT" || resp.TotalTokens != 12 {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+}
+
+func TestChatGPTStreamRetriesTruncatedJSONAtEOFAndRecovers(t *testing.T) {
+	attempts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		w.Header()["Content-Type"] = nil
+		w.WriteHeader(http.StatusOK)
+		if attempts == 1 {
+			_, _ = io.WriteString(w, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\nevent: response.output_item.added\ndata: {\"type\":\"response.output_item")
+			return
+		}
+		_, _ = io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r2\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Recuperado\"}]}]}}\n\n")
+	}))
+	defer srv.Close()
+
+	p := &ChatGPT{
+		tokenSource:  func(context.Context) (string, error) { return "test-token", nil },
+		baseURL:      srv.URL,
+		httpClient:   srv.Client(),
+		retryBackoff: time.Millisecond,
+	}
+
+	resp, err := p.ChatStream(context.Background(), ChatRequest{
+		Model:    "gpt-6.1-sol",
+		Messages: []Message{{Role: "user", Content: "ping"}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("ChatStream did not recover from truncated EOF JSON: %v", err)
+	}
+	if resp.Content != "Recuperado" || attempts != 2 {
+		t.Fatalf("resp=%+v attempts=%d", resp, attempts)
+	}
+}
+
+func TestShouldSanitizeSSEResponse(t *testing.T) {
+	cases := []struct {
+		code int
+		ct   string
+		want bool
+	}{
+		{200, "", true},
+		{200, "text/event-stream", true},
+		{200, "text/event-stream; charset=utf-8", true},
+		{200, "application/json", false},
+		{400, "", false},
+		{500, "text/event-stream", false},
+	}
+	for _, tc := range cases {
+		resp := &http.Response{
+			StatusCode: tc.code,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader("")),
+		}
+		if tc.ct != "" {
+			resp.Header.Set("Content-Type", tc.ct)
+		}
+		if got := shouldSanitizeSSEResponse(resp); got != tc.want {
+			t.Fatalf("code=%d ct=%q: got %v want %v", tc.code, tc.ct, got, tc.want)
+		}
+	}
+}

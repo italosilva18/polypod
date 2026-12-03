@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/openai/openai-go/v3"
@@ -58,8 +60,74 @@ func (p *ChatGPT) streamingHTTPClient() *http.Client {
 // dispatches empty Event.Data on blank lines following ": keep-alive" comments
 // or bare keepalive frames, which causes json.Unmarshal to fail with
 // "unexpected end of JSON input" mid-stream during long reasoning turns.
+//
+// Importantly, ChatGPT's Responses API endpoint frequently omits the
+// Content-Type response header ("") on HTTP 200 SSE streams while openai-go's
+// ssestream.NewDecoder still falls back to eventStreamDecoder; therefore we
+// sanitize whenever StatusCode is 2xx and Content-Type is empty or SSE.
 type sseKeepAliveSanitizingTransport struct {
 	base http.RoundTripper
+}
+
+type chatGPTStreamDiagKey struct{}
+
+type chatGPTStreamDiag struct {
+	mu               sync.Mutex
+	statusCode       int
+	proto            string
+	contentType      string
+	requestID        string
+	cfRay            string
+	sanitized        bool
+	bytesRead        int64
+	eventsForwarded  int
+	commentsSkipped  int
+	emptyDropped     int
+	nonJSONDropped   int
+	lastEvent        string
+	eofTruncated     bool
+	badDataLen       int
+	badFirstByte     string
+	badLastByte      string
+}
+
+func (d *chatGPTStreamDiag) snapshot() []any {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	attrs := []any{
+		"status", d.statusCode,
+		"proto", d.proto,
+		"content_type", d.contentType,
+		"sanitized", d.sanitized,
+		"bytes_read", d.bytesRead,
+		"events_forwarded", d.eventsForwarded,
+		"comments_skipped", d.commentsSkipped,
+		"empty_dropped", d.emptyDropped,
+		"non_json_dropped", d.nonJSONDropped,
+		"last_event", d.lastEvent,
+		"eof_truncated", d.eofTruncated,
+	}
+	if d.requestID != "" {
+		attrs = append(attrs, "request_id", d.requestID)
+	}
+	if d.cfRay != "" {
+		attrs = append(attrs, "cf_ray", d.cfRay)
+	}
+	if d.badDataLen > 0 {
+		attrs = append(attrs, "bad_data_len", d.badDataLen, "bad_first_byte", d.badFirstByte, "bad_last_byte", d.badLastByte)
+	}
+	return attrs
+}
+
+func shouldSanitizeSSEResponse(resp *http.Response) bool {
+	if resp == nil || resp.Body == nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return false
+	}
+	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+	return ct == "" || strings.Contains(ct, "text/event-stream")
 }
 
 func (t *sseKeepAliveSanitizingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -71,26 +139,47 @@ func (t *sseKeepAliveSanitizingTransport) RoundTrip(req *http.Request) (*http.Re
 	if err != nil || resp == nil || resp.Body == nil {
 		return resp, err
 	}
-	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
-		resp.Body = newSSESanitizingReader(resp.Body)
+	diag, _ := req.Context().Value(chatGPTStreamDiagKey{}).(*chatGPTStreamDiag)
+	sanitized := shouldSanitizeSSEResponse(resp)
+	if diag != nil {
+		diag.mu.Lock()
+		diag.statusCode = resp.StatusCode
+		diag.proto = resp.Proto
+		diag.contentType = resp.Header.Get("Content-Type")
+		diag.requestID = resp.Header.Get("X-Request-Id")
+		diag.cfRay = resp.Header.Get("Cf-Ray")
+		diag.sanitized = sanitized
+		diag.mu.Unlock()
+	}
+	if sanitized {
+		resp.Body = newSSESanitizingReaderWithDiag(resp.Body, diag)
 	}
 	return resp, nil
 }
 
 type sseSanitizingReader struct {
-	rc       io.ReadCloser
-	br       *bufio.Reader
-	eventBuf bytes.Buffer
-	hasData  bool
-	pending  []byte
-	eof      bool
-	readErr  error
+	rc           io.ReadCloser
+	br           *bufio.Reader
+	diag         *chatGPTStreamDiag
+	eventBuf     bytes.Buffer
+	dataBuf      bytes.Buffer
+	currentEvent string
+	hasData      bool
+	seenLine     bool
+	pending      []byte
+	eof          bool
+	readErr      error
 }
 
 func newSSESanitizingReader(rc io.ReadCloser) io.ReadCloser {
+	return newSSESanitizingReaderWithDiag(rc, nil)
+}
+
+func newSSESanitizingReaderWithDiag(rc io.ReadCloser, diag *chatGPTStreamDiag) io.ReadCloser {
 	return &sseSanitizingReader{
-		rc: rc,
-		br: bufio.NewReaderSize(rc, 64*1024),
+		rc:   rc,
+		br:   bufio.NewReaderSize(rc, 64*1024),
+		diag: diag,
 	}
 }
 
@@ -104,6 +193,11 @@ func (r *sseSanitizingReader) Read(p []byte) (int, error) {
 		}
 		line, err := r.br.ReadBytes('\n')
 		if len(line) > 0 {
+			if r.diag != nil {
+				r.diag.mu.Lock()
+				r.diag.bytesRead += int64(len(line))
+				r.diag.mu.Unlock()
+			}
 			r.consumeLine(line)
 		}
 		if err != nil {
@@ -124,6 +218,10 @@ func (r *sseSanitizingReader) Read(p []byte) (int, error) {
 }
 
 func (r *sseSanitizingReader) consumeLine(line []byte) {
+	if !r.seenLine {
+		r.seenLine = true
+		line = bytes.TrimPrefix(line, []byte{0xEF, 0xBB, 0xBF})
+	}
 	trimmed := bytes.TrimRight(line, "\r\n")
 	if len(trimmed) == 0 {
 		r.flushEvent(false)
@@ -131,21 +229,103 @@ func (r *sseSanitizingReader) consumeLine(line []byte) {
 	}
 	// SSE comment lines (e.g. ": keep-alive", ": ping", ":") carry no data.
 	if trimmed[0] == ':' {
+		if r.diag != nil {
+			r.diag.mu.Lock()
+			r.diag.commentsSkipped++
+			r.diag.mu.Unlock()
+		}
 		return
 	}
-	if bytes.HasPrefix(trimmed, []byte("data:")) {
-		if len(bytes.TrimSpace(trimmed[len("data:"):])) > 0 {
+	if bytes.HasPrefix(trimmed, []byte("event:")) {
+		r.currentEvent = strings.TrimSpace(string(trimmed[len("event:"):]))
+	} else if bytes.HasPrefix(trimmed, []byte("data:")) {
+		val := trimmed[len("data:"):]
+		if len(val) > 0 && val[0] == ' ' {
+			val = val[1:]
+		}
+		if len(bytes.TrimSpace(val)) > 0 {
 			r.hasData = true
 		}
+		r.dataBuf.Write(val)
+		r.dataBuf.WriteByte('\n')
 	}
 	r.eventBuf.Write(trimmed)
 	r.eventBuf.WriteByte('\n')
 }
 
+func safeByteTag(b byte) string {
+	if b >= 32 && b <= 126 {
+		return fmt.Sprintf("%q(0x%02x)", b, b)
+	}
+	return fmt.Sprintf("0x%02x", b)
+}
+
+func (r *sseSanitizingReader) resetEvent() {
+	r.eventBuf.Reset()
+	r.dataBuf.Reset()
+	r.currentEvent = ""
+	r.hasData = false
+}
+
 func (r *sseSanitizingReader) flushEvent(atEOF bool) {
 	if !r.hasData {
-		r.eventBuf.Reset()
+		if r.diag != nil && (r.eventBuf.Len() > 0 || !atEOF) {
+			r.diag.mu.Lock()
+			r.diag.emptyDropped++
+			r.diag.mu.Unlock()
+		}
+		r.resetEvent()
 		return
+	}
+	payload := bytes.TrimSpace(r.dataBuf.Bytes())
+	isDone := bytes.HasPrefix(payload, []byte("[DONE]"))
+	if !isDone && !json.Valid(payload) {
+		if !atEOF && len(payload) > 0 && payload[0] != '{' && payload[0] != '[' {
+			// Drop non-JSON mid-stream keepalive/ping data frames (e.g. "data: ping").
+			if r.diag != nil {
+				r.diag.mu.Lock()
+				r.diag.nonJSONDropped++
+				r.diag.mu.Unlock()
+			}
+			r.resetEvent()
+			return
+		}
+		if r.diag != nil {
+			firstTag, lastTag := "", ""
+			if len(payload) > 0 {
+				firstTag = safeByteTag(payload[0])
+				lastTag = safeByteTag(payload[len(payload)-1])
+			}
+			r.diag.mu.Lock()
+			r.diag.eofTruncated = atEOF
+			r.diag.badDataLen = len(payload)
+			r.diag.badFirstByte = firstTag
+			r.diag.badLastByte = lastTag
+			r.diag.mu.Unlock()
+		}
+		evName := r.currentEvent
+		r.resetEvent()
+		r.readErr = fmt.Errorf("truncated or malformed SSE JSON frame (eof=%v event=%q len=%d): %w", atEOF, evName, len(payload), io.ErrUnexpectedEOF)
+		return
+	}
+	if r.diag != nil {
+		evName := r.currentEvent
+		if isDone {
+			evName = "[DONE]"
+		} else if evName == "" {
+			var hdr struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(payload, &hdr) == nil && hdr.Type != "" {
+				evName = hdr.Type
+			}
+		}
+		r.diag.mu.Lock()
+		r.diag.eventsForwarded++
+		if evName != "" {
+			r.diag.lastEvent = evName
+		}
+		r.diag.mu.Unlock()
 	}
 	// Ensure trailing blank line so ssestream.eventStreamDecoder dispatches
 	// the buffered event immediately (including final events right before EOF).
@@ -153,8 +333,7 @@ func (r *sseSanitizingReader) flushEvent(atEOF bool) {
 	if atEOF || r.eventBuf.Len() > 0 {
 		r.pending = append(r.pending[:0], r.eventBuf.Bytes()...)
 	}
-	r.eventBuf.Reset()
-	r.hasData = false
+	r.resetEvent()
 }
 
 func (r *sseSanitizingReader) Close() error {
@@ -318,11 +497,14 @@ func (p *ChatGPT) chatStreamOnce(
 	callback StreamCallback,
 	itemReady func(index int64, call *ToolCall),
 ) (*ChatResponse, error) {
-	client, params, err := p.request(ctx, req)
+	started := time.Now()
+	diag := &chatGPTStreamDiag{}
+	streamCtx := context.WithValue(ctx, chatGPTStreamDiagKey{}, diag)
+	client, params, err := p.request(streamCtx, req)
 	if err != nil {
 		return nil, err
 	}
-	stream := client.Responses.NewStreaming(ctx, params)
+	stream := client.Responses.NewStreaming(streamCtx, params)
 	defer stream.Close()
 
 	var final *responses.Response
@@ -391,9 +573,13 @@ func (p *ChatGPT) chatStreamOnce(
 		}
 	}
 	if err := stream.Err(); err != nil {
+		attrs := append([]any{"elapsed_ms", time.Since(started).Milliseconds(), "model", req.Model, "messages", len(req.Messages), "tools", len(req.Tools), "error", err.Error()}, diag.snapshot()...)
+		slog.Warn("chatgpt responses stream failed", attrs...)
 		return nil, fmt.Errorf("ChatGPT Responses stream: %w", err)
 	}
 	if final == nil {
+		attrs := append([]any{"elapsed_ms", time.Since(started).Milliseconds(), "model", req.Model, "messages", len(req.Messages), "tools", len(req.Tools), "error", "no_final_response"}, diag.snapshot()...)
+		slog.Warn("chatgpt responses stream ended without final response", attrs...)
 		return nil, fmt.Errorf("ChatGPT Responses stream terminou sem resposta final: %w", io.ErrUnexpectedEOF)
 	}
 	if final.Status != responses.ResponseStatusCompleted {
